@@ -23,3 +23,7 @@ Thumbs.db
 # 日志与临时文件
 *.log
 *.tmp
+
+# Go 本地构建产物
+/storage/storage
+/storage/gateway
