@@ -1,0 +1,382 @@
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from .config import DEFAULT_CONFIG, AppConfig, data_dir, validate_config
+
+
+def now() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+class Database:
+    def __init__(self, path: str | None = None):
+        directory = Path(path or data_dir())
+        directory.mkdir(parents=True, exist_ok=True)
+        self.path = str(directory / "sync115.db")
+        self._lock = threading.RLock()
+        if Path(self.path).exists():
+            os.chmod(self.path, 0o600)
+        with self.connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS auth (
+                    id INTEGER PRIMARY KEY CHECK(id=1), client_id TEXT NOT NULL,
+                    access_token TEXT NOT NULL, refresh_token TEXT NOT NULL,
+                    expires_at REAL NOT NULL, kicked INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS files (
+                    rel_path TEXT PRIMARY KEY, size INTEGER NOT NULL,
+                    mtime REAL NOT NULL, sha1 TEXT NOT NULL DEFAULT '',
+                    preid TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE IF NOT EXISTS jobs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    rel_path TEXT NOT NULL, target_cid TEXT NOT NULL,
+                    target_path TEXT NOT NULL DEFAULT '',
+                    state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
+                    progress REAL NOT NULL DEFAULT 0, cloud_fid TEXT NOT NULL DEFAULT '',
+                    rclone_job_id TEXT NOT NULL DEFAULT '',
+                    action TEXT NOT NULL DEFAULT '', method TEXT NOT NULL DEFAULT '',
+                    last_error TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                    UNIQUE(rel_path, target_cid)
+                );
+                CREATE INDEX IF NOT EXISTS idx_jobs_state ON jobs(state, id);
+                CREATE TABLE IF NOT EXISTS runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, status TEXT NOT NULL,
+                    started_at TEXT NOT NULL, finished_at TEXT NOT NULL DEFAULT '',
+                    scanned INTEGER NOT NULL DEFAULT 0, cloud_count INTEGER NOT NULL DEFAULT 0,
+                    todo INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0,
+                    skipped INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0,
+                    message TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE IF NOT EXISTS logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, time TEXT NOT NULL,
+                    level TEXT NOT NULL, message TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS counters (
+                    day TEXT PRIMARY KEY, uploads INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS compare_tasks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, status TEXT NOT NULL,
+                    mode TEXT NOT NULL DEFAULT '', started_at TEXT NOT NULL,
+                    finished_at TEXT NOT NULL DEFAULT '', scanned INTEGER NOT NULL DEFAULT 0,
+                    changed_files INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0,
+                    cloud_count INTEGER NOT NULL DEFAULT 0, todo INTEGER NOT NULL DEFAULT 0,
+                    skipped INTEGER NOT NULL DEFAULT 0, conflicts INTEGER NOT NULL DEFAULT 0,
+                    delete_cloud INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE IF NOT EXISTS compare_items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, rel_path TEXT NOT NULL,
+                    target_rel TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_compare_items_status ON compare_items(status, rel_path);
+                """
+            )
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(jobs)")}
+            if "target_path" not in columns:
+                conn.execute("ALTER TABLE jobs ADD COLUMN target_path TEXT NOT NULL DEFAULT ''")
+            if "rclone_job_id" not in columns:
+                conn.execute("ALTER TABLE jobs ADD COLUMN rclone_job_id TEXT NOT NULL DEFAULT ''")
+            if "action" not in columns:
+                conn.execute("ALTER TABLE jobs ADD COLUMN action TEXT NOT NULL DEFAULT ''")
+            if "method" not in columns:
+                conn.execute("ALTER TABLE jobs ADD COLUMN method TEXT NOT NULL DEFAULT ''")
+            conn.execute("UPDATE jobs SET target_path='/' WHERE target_path=''")
+            row = conn.execute("SELECT value FROM meta WHERE key='config'").fetchone()
+            if row:
+                raw = json.loads(row["value"])
+                storage = raw.setdefault("storage", {})
+                if "target_path" not in storage:
+                    storage["target_path"] = DEFAULT_CONFIG["storage"]["target_path"]
+                if "incremental_enabled" not in storage:
+                    storage["incremental_enabled"] = DEFAULT_CONFIG["storage"]["incremental_enabled"]
+                if not conn.execute("SELECT 1 FROM meta WHERE key='migrated_video_filter'").fetchone():
+                    filters = raw.setdefault("filters", {})
+                    if not filters.get("include_extensions"):
+                        filters["include_extensions"] = list(DEFAULT_CONFIG["filters"]["include_extensions"])
+                    conn.execute("INSERT INTO meta(key,value) VALUES('migrated_video_filter','1')")
+                clean = validate_config(raw)
+                conn.execute(
+                    "UPDATE meta SET value=? WHERE key='config'",
+                    (json.dumps(clean, ensure_ascii=False),),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO meta(key,value) VALUES('config',?)",
+                    (json.dumps(AppConfig().to_dict(), ensure_ascii=False),),
+                )
+
+    @contextmanager
+    def connect(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(self.path, timeout=30, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=FULL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        with self._lock, self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def get_meta(self, key: str, default: Any = None) -> Any:
+        with self._lock, self.connect() as conn:
+            row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return json.loads(row["value"]) if row else default
+
+    def set_meta(self, key: str, value: Any) -> None:
+        with self.transaction() as conn:
+            conn.execute(
+                "INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, json.dumps(value, ensure_ascii=False)),
+            )
+
+    def get_config(self) -> dict[str, Any]:
+        with self._lock, self.connect() as conn:
+            row = conn.execute("SELECT value FROM meta WHERE key='config'").fetchone()
+        return validate_config(json.loads(row["value"]))
+
+    def save_config(self, config: dict[str, Any]) -> dict[str, Any]:
+        clean = validate_config(config)
+        with self.transaction() as conn:
+            conn.execute(
+                "INSERT INTO meta(key,value) VALUES('config',?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (json.dumps(clean, ensure_ascii=False),),
+            )
+        return clean
+
+    def get_auth(self) -> dict[str, Any] | None:
+        with self._lock, self.connect() as conn:
+            row = conn.execute("SELECT * FROM auth WHERE id=1").fetchone()
+        return dict(row) if row else None
+
+    def save_auth(self, auth: dict[str, Any]) -> None:
+        with self.transaction() as conn:
+            conn.execute(
+                "INSERT INTO auth(id,client_id,access_token,refresh_token,expires_at,kicked,updated_at) "
+                "VALUES(1,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+                "client_id=excluded.client_id,access_token=excluded.access_token,"
+                "refresh_token=excluded.refresh_token,expires_at=excluded.expires_at,"
+                "kicked=excluded.kicked,updated_at=excluded.updated_at",
+                (
+                    auth["client_id"], auth["access_token"], auth["refresh_token"],
+                    float(auth["expires_at"]), int(auth.get("kicked", False)), now(),
+                ),
+            )
+
+    def clear_auth(self) -> None:
+        with self.transaction() as conn:
+            conn.execute("DELETE FROM auth WHERE id=1")
+
+    def log(self, level: str, message: str) -> None:
+        with self.transaction() as conn:
+            conn.execute("INSERT INTO logs(time,level,message) VALUES(?,?,?)", (now(), level, message[:4000]))
+            conn.execute("DELETE FROM logs WHERE id NOT IN (SELECT id FROM logs ORDER BY id DESC LIMIT 5000)")
+
+    def logs(self, limit: int = 200) -> list[dict[str, Any]]:
+        with self._lock, self.connect() as conn:
+            rows = conn.execute("SELECT * FROM logs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        return [dict(row) for row in rows]
+
+    def create_run(self) -> int:
+        with self.transaction() as conn:
+            cur = conn.execute("INSERT INTO runs(status,started_at) VALUES('running',?)", (now(),))
+            return int(cur.lastrowid)
+
+    def update_run(self, run_id: int, **values: Any) -> None:
+        allowed = {"status", "finished_at", "scanned", "cloud_count", "todo", "done", "skipped", "failed", "message"}
+        assignments = ",".join(f"{key}=?" for key in values if key in allowed)
+        params = [values[key] for key in values if key in allowed]
+        if assignments:
+            with self.transaction() as conn:
+                conn.execute(f"UPDATE runs SET {assignments} WHERE id=?", [*params, run_id])
+
+    def last_run(self) -> dict[str, Any] | None:
+        with self._lock, self.connect() as conn:
+            row = conn.execute("SELECT * FROM runs ORDER BY id DESC LIMIT 1").fetchone()
+        return dict(row) if row else None
+
+    def create_compare_task(self, mode: str = "") -> int:
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "INSERT INTO compare_tasks(status,mode,started_at) VALUES('running',?,?)", (mode, now())
+            )
+            return int(cur.lastrowid)
+
+    def update_compare_task(self, task_id: int, **values: Any) -> None:
+        allowed = {
+            "status", "mode", "finished_at", "scanned", "changed_files", "deleted",
+            "cloud_count", "todo", "skipped", "conflicts", "delete_cloud", "message",
+        }
+        assignments = ",".join(f"{key}=?" for key in values if key in allowed)
+        params = [values[key] for key in values if key in allowed]
+        if assignments:
+            with self.transaction() as conn:
+                conn.execute(f"UPDATE compare_tasks SET {assignments} WHERE id=?", [*params, task_id])
+
+    def last_compare_task(self) -> dict[str, Any] | None:
+        with self._lock, self.connect() as conn:
+            row = conn.execute("SELECT * FROM compare_tasks ORDER BY id DESC LIMIT 1").fetchone()
+        return dict(row) if row else None
+
+    def compare_tasks(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock, self.connect() as conn:
+            rows = conn.execute("SELECT * FROM compare_tasks ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        return [dict(row) for row in rows]
+
+    def compare_result_items(self, target_path: str, target_cid: str, limit: int = 2000) -> list[dict[str, Any]]:
+        order = (
+            "CASE COALESCE(j.state, ci.status) WHEN 'uploading' THEN 0 WHEN 'pending' THEN 1 "
+            "WHEN 'conflict' THEN 2 WHEN 'failed' THEN 3 WHEN 'cloud_extra' THEN 4 "
+            "WHEN 'completed' THEN 5 ELSE 6 END, ci.rel_path"
+        )
+        with self._lock, self.connect() as conn:
+            rows = conn.execute(
+                "SELECT ci.rel_path,ci.target_rel,ci.size,ci.status AS compare_status,ci.detail,"
+                "ci.updated_at AS compared_at,j.state AS job_state,j.progress,j.last_error,"
+                "j.method,j.updated_at AS job_updated_at "
+                "FROM compare_items ci LEFT JOIN jobs j ON j.rel_path=ci.rel_path "
+                "AND j.target_path=? AND j.target_cid=? "
+                f"ORDER BY {order} LIMIT ?",
+                (target_path, target_cid, limit),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def compare_result_counts(self) -> dict[str, int]:
+        with self._lock, self.connect() as conn:
+            rows = conn.execute("SELECT status,COUNT(*) AS count FROM compare_items GROUP BY status").fetchall()
+        return {row["status"]: int(row["count"]) for row in rows}
+
+    def pending_job_count(self, target_path: str) -> int:
+        with self._lock, self.connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM jobs WHERE target_path=? AND state='pending'", (target_path,)
+            ).fetchone()
+        return int(row[0]) if row else 0
+
+    def jobs(self, limit: int = 100) -> list[dict[str, Any]]:
+        with self._lock, self.connect() as conn:
+            rows = conn.execute("SELECT * FROM jobs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        return [dict(row) for row in rows]
+
+    def job_counts(self) -> dict[str, int]:
+        with self._lock, self.connect() as conn:
+            rows = conn.execute("SELECT state,COUNT(*) AS count FROM jobs GROUP BY state").fetchall()
+        return {row["state"]: row["count"] for row in rows}
+
+    def total_files(self) -> int:
+        with self._lock, self.connect() as conn:
+            return int(conn.execute("SELECT COUNT(*) FROM files").fetchone()[0])
+
+    def increment_uploads(self, count: int = 1) -> None:
+        day = datetime.now().astimezone().date().isoformat()
+        with self.transaction() as conn:
+            conn.execute("INSERT INTO counters(day,uploads) VALUES(?,?) ON CONFLICT(day) DO UPDATE SET uploads=uploads+?", (day, count, count))
+
+    def uploads_today(self) -> int:
+        day = datetime.now().astimezone().date().isoformat()
+        with self._lock, self.connect() as conn:
+            row = conn.execute("SELECT uploads FROM counters WHERE day=?", (day,)).fetchone()
+        return int(row["uploads"]) if row else 0
+
+    def all_files(self) -> list[dict[str, Any]]:
+        with self._lock, self.connect() as conn:
+            rows = conn.execute("SELECT rel_path,size,mtime,sha1,preid FROM files ORDER BY rel_path").fetchall()
+        return [dict(row) for row in rows]
+
+    def replace_files(self, files: list[dict[str, Any]], target_path: str) -> bool:
+        new_map = {item["rel_path"]: (int(item["size"]), float(item["mtime"]), str(item.get("sha1") or "")) for item in files}
+        with self.transaction() as conn:
+            old_rows = conn.execute("SELECT rel_path,size,mtime,sha1 FROM files").fetchall()
+            old_map = {row["rel_path"]: (int(row["size"]), float(row["mtime"]), str(row["sha1"] or "")) for row in old_rows}
+            conn.execute("DELETE FROM files")
+            conn.executemany(
+                "INSERT INTO files(rel_path,size,mtime,sha1,preid) VALUES(:rel_path,:size,:mtime,:sha1,:preid)",
+                files,
+            )
+            conn.execute(
+                "DELETE FROM jobs WHERE target_path=? AND state IN ('pending','conflict') "
+                "AND rel_path NOT IN (SELECT rel_path FROM files)", (target_path,),
+            )
+        return new_map != old_map
+
+    def apply_file_changes(self, changed: list[dict[str, Any]], deleted: list[str], target_path: str) -> tuple[bool, list[str]]:
+        changed_any = False
+        deleted_present: list[str] = []
+        with self.transaction() as conn:
+            for item in changed:
+                old = conn.execute("SELECT size,mtime,sha1 FROM files WHERE rel_path=?", (item["rel_path"],)).fetchone()
+                new_tuple = (int(item["size"]), float(item["mtime"]), str(item.get("sha1") or ""))
+                if old is None or (int(old["size"]), float(old["mtime"]), str(old["sha1"] or "")) != new_tuple:
+                    changed_any = True
+                conn.execute(
+                    "INSERT INTO files(rel_path,size,mtime,sha1,preid) VALUES(:rel_path,:size,:mtime,:sha1,:preid) "
+                    "ON CONFLICT(rel_path) DO UPDATE SET size=excluded.size,mtime=excluded.mtime,sha1=excluded.sha1,preid=excluded.preid",
+                    item,
+                )
+            for rel_path in deleted:
+                row = conn.execute("SELECT 1 FROM files WHERE rel_path=?", (rel_path,)).fetchone()
+                if row:
+                    deleted_present.append(rel_path)
+                    changed_any = True
+                conn.execute("DELETE FROM files WHERE rel_path=?", (rel_path,))
+                conn.execute(
+                    "DELETE FROM jobs WHERE rel_path=? AND target_path=? AND state IN ('pending','conflict')",
+                    (rel_path, target_path),
+                )
+        return changed_any, deleted_present
+
+    def upsert_file_hash(self, rel_path: str, sha1: str, preid: str) -> None:
+        with self.transaction() as conn:
+            conn.execute("UPDATE files SET sha1=?,preid=? WHERE rel_path=?", (sha1, preid, rel_path))
+
+    def next_jobs(self, target_path: str) -> list[dict[str, Any]]:
+        with self._lock, self.connect() as conn:
+            rows = conn.execute(
+                "SELECT j.*,f.mtime FROM jobs j LEFT JOIN files f ON f.rel_path=j.rel_path "
+                "WHERE j.target_path=? AND j.state='pending' ORDER BY j.id LIMIT 1000", (target_path,)
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def retry_jobs(self) -> int:
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "UPDATE jobs SET state='pending',attempts=0,progress=0,method='',last_error='',updated_at=? "
+                "WHERE state IN ('failed','conflict')", (now(),),
+            )
+            return int(cur.rowcount)
+
+    def clear_jobs(self, state: str = "done") -> int:
+        if state not in {"done", "failed", "conflict", "all"}:
+            raise ValueError("无效的任务状态")
+        with self.transaction() as conn:
+            if state == "all":
+                cur = conn.execute("DELETE FROM jobs WHERE state != 'uploading'")
+            else:
+                cur = conn.execute("DELETE FROM jobs WHERE state=?", (state,))
+            return int(cur.rowcount)

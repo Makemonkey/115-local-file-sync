@@ -1,0 +1,58 @@
+name: sync115
+services:
+  sync115:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        BASE_IMAGE: "${SYNC115_BASE_IMAGE:-python:3.12-slim}"
+    image: sync115:local
+    container_name: sync115
+    restart: unless-stopped
+    user: "${SYNC115_UID:-1026}:${SYNC115_GID:-101}"
+    ports:
+      - "${SYNC115_BIND_ADDRESS:-127.0.0.1}:${SYNC115_WEB_PORT:-1108}:8080"
+    environment:
+      - TZ=Asia/Shanghai
+      - SYNC115_INTERNAL_TOKEN=${SYNC115_INTERNAL_TOKEN:?Set SYNC115_INTERNAL_TOKEN in .env}
+    volumes:
+      - "${SYNC115_DATA_DIR:-./data}:/data"
+    depends_on:
+      sync115-storage:
+        condition: service_healthy
+    networks:
+      sync115:
+      egress:
+
+  sync115-storage:
+    build:
+      context: .
+      dockerfile: Dockerfile.storage
+      args:
+        RUNTIME_BASE_IMAGE: "${SYNC115_RUNTIME_BASE_IMAGE:-docker.m.daocloud.io/library/alpine:3.20}"
+        RCLONE_BASE_IMAGE: "${SYNC115_RCLONE_BASE_IMAGE:-docker.m.daocloud.io/rclone/rclone:1.70.2}"
+        BUILD_BASE_IMAGE: "${SYNC115_BUILD_BASE_IMAGE:-docker.m.daocloud.io/library/golang:1.23-alpine}"
+    image: sync115-storage:local
+    container_name: sync115-storage
+    restart: unless-stopped
+    user: "${SYNC115_UID:-1026}:${SYNC115_GID:-101}"
+    environment:
+      - TZ=Asia/Shanghai
+      - SYNC115_INTERNAL_TOKEN=${SYNC115_INTERNAL_TOKEN:?Set SYNC115_INTERNAL_TOKEN in .env}
+      - SYNC115_SOURCE_ROOT=/source
+      - SYNC115_DATA_DIR=/data
+      - SYNC115_STAGING_DIR=/data/staging
+      - SYNC115_RCLONE_BINARY=/usr/local/bin/rclone
+    volumes:
+      - "${SYNC115_SOURCE_DIR:-./source}:/source:ro"
+      - "${SYNC115_STORAGE_DATA_DIR:-./storage-data}:/data"
+    networks:
+      sync115:
+      egress:
+
+networks:
+  sync115:
+    driver: bridge
+    internal: true
+  egress:
+    driver: bridge

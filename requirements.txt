@@ -1,0 +1,6 @@
+fastapi==0.115.6
+uvicorn==0.34.0
+httpx==0.28.1
+oss2==2.19.1
+qrcode==8.0
+pillow==11.0.0

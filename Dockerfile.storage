@@ -1,0 +1,29 @@
+ARG BUILD_BASE_IMAGE=golang:1.23-alpine
+ARG RUNTIME_BASE_IMAGE=alpine:3.20
+ARG RCLONE_BASE_IMAGE=rclone/rclone:1.70.2
+FROM ${RCLONE_BASE_IMAGE} AS rclone
+FROM ${BUILD_BASE_IMAGE} AS builder
+
+WORKDIR /build
+COPY storage/ ./
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /gateway .
+
+FROM ${RUNTIME_BASE_IMAGE}
+
+COPY --from=rclone /usr/local/bin/rclone /usr/local/bin/rclone
+COPY --from=builder /gateway /usr/local/bin/gateway
+
+RUN apk add --no-cache ca-certificates tzdata \
+    && mkdir -p /data/staging /source \
+    && chmod 0755 /usr/local/bin/gateway /usr/local/bin/rclone
+
+ENV SYNC115_SOURCE_ROOT=/source \
+    SYNC115_DATA_DIR=/data \
+    SYNC115_STAGING_DIR=/data/staging \
+    SYNC115_RCLONE_BINARY=/usr/local/bin/rclone \
+    TZ=Asia/Shanghai
+
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/gateway"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+    CMD ["/usr/local/bin/gateway", "healthcheck"]
