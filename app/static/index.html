@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="color-scheme" content="dark">
-<title>115 影视同步台</title>
+<title>115 本地文件同步器</title>
 <style>
 :root{--bg:#080d16;--bg-soft:#0d1522;--panel:#111b2b;--panel-2:#152238;--line:#22334b;--line-soft:#1a283b;--text:#edf4ff;--muted:#8ea2bd;--dim:#5f7390;--accent:#43e0c2;--accent-2:#1fb89f;--blue:#67a8ff;--danger:#ff7086;--warn:#ffc266;--purple:#b699ff;--shadow:0 18px 50px #0004;--radius:16px}
 *{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:radial-gradient(ellipse at 85% -10%,#12344355,transparent 40%),var(--bg);color:var(--text);font-family:Inter,"Segoe UI","Microsoft YaHei",system-ui,-apple-system,sans-serif;font-size:14px;line-height:1.55;min-height:100vh}button,input,select,textarea{font:inherit}button,a,input,select,textarea{-webkit-tap-highlight-color:transparent}button{cursor:pointer}button:disabled{cursor:not-allowed;opacity:.45}a{color:var(--blue)}svg.icon{width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex-shrink:0}.sprite{position:absolute;width:0;height:0;overflow:hidden}[hidden]{display:none!important}
@@ -158,11 +158,11 @@ body.rail-collapsed .rail-fab{display:inline-flex}
 <symbol id="i-spark" viewBox="0 0 24 24"><path d="m12 3 2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2z"/></symbol>
 </defs></svg>
 
-<div class="boot-screen" id="bootScreen" role="status" aria-live="polite"><div class="load-state"><svg class="icon"><use href="#i-sync"/></svg>正在连接 115 影视同步台服务…</div></div>
+<div class="boot-screen" id="bootScreen" role="status" aria-live="polite"><div class="load-state"><svg class="icon"><use href="#i-sync"/></svg>正在连接 115 本地文件同步器服务…</div></div>
 
 <div class="login" id="loginView" hidden>
   <form class="login-card" id="loginForm">
-    <div class="brand"><div class="brand-mark"><svg class="icon"><use href="#i-sync"/></svg></div><div><div class="brand-title">115 影视同步台</div><div class="brand-sub">Media Sync Console</div></div></div>
+    <div class="brand"><div class="brand-mark"><svg class="icon"><use href="#i-sync"/></svg></div><div><div class="brand-title">115 本地文件同步器</div><div class="brand-sub">Local File Sync Console</div></div></div>
     <h1>欢迎回来</h1><p>此控制台已启用访问密码，请输入密码继续。</p>
     <label class="field-label" for="loginPassword">管理密码</label>
     <input class="input" id="loginPassword" type="password" autocomplete="current-password" placeholder="请输入管理密码" required>
@@ -174,7 +174,7 @@ body.rail-collapsed .rail-fab{display:inline-flex}
 
 <div class="app" id="appShell" hidden>
   <aside class="sidebar" id="sidebar" aria-label="侧边导航">
-    <div class="brand"><div class="brand-mark"><svg class="icon"><use href="#i-sync"/></svg></div><div><div class="brand-title">115 影视同步台</div><div class="brand-sub">Media Sync Console</div></div></div>
+    <div class="brand"><div class="brand-mark"><svg class="icon"><use href="#i-sync"/></svg></div><div><div class="brand-title">115 本地文件同步器</div><div class="brand-sub">Local File Sync Console</div></div></div>
     <div class="nav-label">工作空间</div>
     <nav class="nav" aria-label="主导航">
       <button class="nav-btn active" type="button" data-view="overview"><svg class="icon"><use href="#i-grid"/></svg><span>工作台</span><span class="nav-dot" aria-hidden="true"></span></button>
@@ -206,10 +206,10 @@ body.rail-collapsed .rail-fab{display:inline-flex}
         <div class="panel section-gap compare-panel" id="comparePanel">
           <div class="panel-head"><span class="panel-title">目录比对</span><span class="badge" id="compareRunBadge">空闲</span><span class="panel-sub">只核对差异并更新同步文件列表，不上传文件</span><span class="spacer"></span><button class="btn primary small" type="button" data-compare-start id="compareStartBtn"><svg class="icon"><use href="#i-refresh"/></svg>立即比对</button><button class="btn ghost small" type="button" data-view="jobs" data-jobs-tab="compare">查看比对结果<svg class="icon"><use href="#i-chevron"/></svg></button></div>
           <div class="panel-body">
-            <div class="run-desc" id="compareDescription">点击“立即比对”扫描本地视频并与 115 云端目录核对差异，完成后直接更新同步文件列表。</div>
+            <div class="run-desc" id="compareDescription">点击“立即比对”扫描本地文件并与 115 云端目录核对差异，完成后直接更新同步文件列表。</div>
             <div class="metric-grid" aria-label="最近一次比对结果">
               <div class="metric-card"><div class="metric-label">最近比对</div><div class="metric-value" id="compareLastTime">—</div><div class="field-help" id="compareLastMode">尚未比对</div></div>
-              <div class="metric-card"><div class="metric-label">本地视频</div><div class="metric-value" id="compareScanned">—</div><div class="field-help">符合过滤规则的本地文件</div></div>
+              <div class="metric-card"><div class="metric-label">本地文件</div><div class="metric-value" id="compareScanned">—</div><div class="field-help">符合过滤规则的本地文件</div></div>
               <div class="metric-card"><div class="metric-label">云端文件</div><div class="metric-value" id="compareCloud">—</div><div class="field-help">目标目录下的云端文件</div></div>
               <div class="metric-card"><div class="metric-label">待上传</div><div class="metric-value" id="compareTodo">—</div><div class="field-help">同步队列将消费这些文件</div></div>
               <div class="metric-card"><div class="metric-label">已存在 / 过滤</div><div class="metric-value" id="compareSkipped">—</div><div class="field-help">云端已存在或未通过过滤</div></div>
@@ -256,7 +256,7 @@ body.rail-collapsed .rail-fab{display:inline-flex}
       </section>
 
       <section class="view" id="view-jobs" hidden aria-labelledby="jobsTitle">
-        <div class="page-intro"><div class="intro-copy"><h1 id="jobsTitle">任务队列</h1><p>目录比对与同步上传已拆分为两部分：先核对差异更新文件列表，再逐个上传视频文件。</p></div><div class="intro-actions"><button class="btn ghost" type="button" data-refresh="jobs"><svg class="icon"><use href="#i-refresh"/></svg>刷新任务</button></div></div>
+        <div class="page-intro"><div class="intro-copy"><h1 id="jobsTitle">任务队列</h1><p>目录比对与同步上传已拆分为两部分：先核对差异更新文件列表，再逐个上传文件。</p></div><div class="intro-actions"><button class="btn ghost" type="button" data-refresh="jobs"><svg class="icon"><use href="#i-refresh"/></svg>刷新任务</button></div></div>
         <div class="subtabs" role="tablist" aria-label="任务队列分区">
           <button class="active" type="button" role="tab" id="tab-jobs-compare" aria-controls="jobs-compare" aria-selected="true" data-jobs-tab="compare"><svg class="icon"><use href="#i-filter"/></svg>比对任务</button>
           <button type="button" role="tab" id="tab-jobs-sync" aria-controls="jobs-sync" aria-selected="false" data-jobs-tab="sync"><svg class="icon"><use href="#i-upload"/></svg>同步任务</button>
@@ -268,7 +268,7 @@ body.rail-collapsed .rail-fab{display:inline-flex}
               <div class="run-desc" id="jobsCompareDescription">同步任务进行中时点击“立即比对”会自动排队等待；比对完成后直接更新同步文件列表。</div>
               <div class="metric-grid" aria-label="最近一次比对结果">
                 <div class="metric-card"><div class="metric-label">最近比对</div><div class="metric-value" id="jobsCompareLastTime">—</div><div class="field-help" id="jobsCompareLastMode">尚未比对</div></div>
-                <div class="metric-card"><div class="metric-label">本地视频</div><div class="metric-value" id="jobsCompareScanned">—</div><div class="field-help">符合过滤规则的本地文件</div></div>
+                <div class="metric-card"><div class="metric-label">本地文件</div><div class="metric-value" id="jobsCompareScanned">—</div><div class="field-help">符合过滤规则的本地文件</div></div>
                 <div class="metric-card"><div class="metric-label">云端文件</div><div class="metric-value" id="jobsCompareCloud">—</div><div class="field-help">目标目录下的云端文件</div></div>
                 <div class="metric-card"><div class="metric-label">待上传</div><div class="metric-value" id="jobsCompareTodo">—</div><div class="field-help">同步任务将消费这些文件</div></div>
                 <div class="metric-card"><div class="metric-label">已存在 / 过滤</div><div class="metric-value" id="jobsCompareSkipped">—</div><div class="field-help">云端已存在或未通过过滤</div></div>
@@ -380,12 +380,12 @@ body.rail-collapsed .rail-fab{display:inline-flex}
                 <div class="target-summary"><svg class="icon"><use href="#i-drive"/></svg><div class="target-summary-main"><strong>本地同步目录</strong><code id="localSummaryText">正在读取…</code></div><button class="btn" type="button" id="browseLocalBtn"><svg class="icon"><use href="#i-folder"/></svg>选择本地目录</button></div>
                 <div class="target-summary"><svg class="icon"><use href="#i-cloud"/></svg><div class="target-summary-main"><strong>115 云端目标目录</strong><code id="targetSummaryText">正在读取…</code></div><button class="btn" type="button" id="browseTargetBtn"><svg class="icon"><use href="#i-folder"/></svg>按路径选择目录</button></div>
               </div>
-              <p class="field-help target-tip">本地挂载根目录为 storage 容器的 <code>/source</code>（只读），可在其中选择要同步的子目录。开启增量扫描后会监听本地视频的新增、修改和删除；定期全量扫描负责校准漏掉的变化，删除本地文件时会移出待上传队列，开启“删除云端多余文件”时同步删除云端副本。</p>
+              <p class="field-help target-tip">本地挂载根目录为 storage 容器的 <code>/source</code>（只读），可在其中选择要同步的子目录。开启增量扫描后会监听本地文件的新增、修改和删除；定期全量扫描负责校准漏掉的变化，删除本地文件时会移出待上传队列，开启“删除云端多余文件”时同步删除云端副本。</p>
               <div class="form-grid" data-section="storage"></div>
             </div></section>
             <section class="panel config-section" id="section-filters"><div class="panel-head"><span class="section-index">02</span><span class="panel-title">文件过滤与排除</span><span class="panel-sub">比对前按扩展名、目录、大小与修改时间筛选</span></div><div class="panel-body"><div class="form-grid" data-section="filters"></div></div></section>
             <section class="panel config-section" id="section-policies"><div class="panel-head"><span class="section-index">03</span><span class="panel-title">覆盖与删除策略</span><span class="panel-sub">比对发现同名差异或云端多出时的处理规则</span></div><div class="panel-body"><div class="notice"><svg class="icon"><use href="#i-shield"/></svg><div>这些规则归入目录比对：覆盖规则决定云端同名但大小或哈希不同时是跳过还是覆盖上传；删除规则默认关闭，开启后比对阶段会删除云端多出的文件。</div></div><div class="form-grid" data-section="policies"></div></div></section>
-            <section class="panel config-section" id="section-compare-schedule"><div class="panel-head"><span class="section-index">04</span><span class="panel-title">比对计划</span><span class="panel-sub">自动比对、增量检查与全量校准</span></div><div class="panel-body"><div class="notice"><svg class="icon"><use href="#i-info"/></svg><div>比对只扫描本地视频、读取云端目录并更新同步文件列表，不会上传文件。开启“启用自动比对”后按增量检查间隔自动发现本地变化；全量扫描用于定期校准。同步任务进行中点击“立即比对”会等待同步完成后再执行。</div></div><div class="form-grid" data-section="schedule" data-schedule-group="compare"></div></div></section>
+            <section class="panel config-section" id="section-compare-schedule"><div class="panel-head"><span class="section-index">04</span><span class="panel-title">比对计划</span><span class="panel-sub">自动比对、增量检查与全量校准</span></div><div class="panel-body"><div class="notice"><svg class="icon"><use href="#i-info"/></svg><div>比对只扫描本地文件、读取云端目录并更新同步文件列表，不会上传文件。开启“启用自动比对”后按增量检查间隔自动发现本地变化；全量扫描用于定期校准。同步任务进行中点击“立即比对”会等待同步完成后再执行。</div></div><div class="form-grid" data-section="schedule" data-schedule-group="compare"></div></div></section>
             <section class="panel config-section" id="section-sync-schedule"><div class="panel-head"><span class="section-index">05</span><span class="panel-title">同步计划</span><span class="panel-sub">自动同步、逐个上传间隔与同步时间窗</span></div><div class="panel-body"><div class="notice"><svg class="icon"><use href="#i-info"/></svg><div>同步只消费比对生成的待上传队列，不会自动重新比对；队列为空时请先执行目录比对。开启“启用自动同步”后只在同步时间窗内开始新的自动上传；手动“开始同步”不受时间窗限制，但仍遵守上传间隔、限流冷却和请求次数上限。</div></div><div class="form-grid" data-section="schedule" data-schedule-group="sync"></div></div></section>
             <section class="panel config-section" id="section-limits"><div class="panel-head"><span class="section-index">06</span><span class="panel-title">上传与请求限制</span><span class="panel-sub">最小间隔、单轮/每日上传上限与重试</span></div><div class="panel-body"><div class="notice"><svg class="icon"><use href="#i-info"/></svg><div>上传采用逐个方式，每个文件完成后再按“上传间隔 ± 随机浮动”等待下一个；这里的下限与上限用于兜底控制速度，限流冷却和每小时/每天请求次数上限在“账号风控”中设置。</div></div><div class="form-grid" data-section="limits"></div></div></section>
             <section class="panel config-section" id="section-health"><div class="panel-head"><span class="section-index">07</span><span class="panel-title">账号风控</span><span class="panel-sub">健康检查、请求次数上限与冷却</span></div><div class="panel-body"><div class="notice"><svg class="icon"><use href="#i-shield"/></svg><div>定期检测 115 账号与网络状态；遇到限流会暂停新上传并进入冷却，不会自动切换 AppID。请求次数上限和提醒线只用于控制同步速度。</div></div><div class="form-grid" data-section="health"></div></div></section>
@@ -507,9 +507,9 @@ body.rail-collapsed .rail-fab{display:inline-flex}
   };
   const FIELD_META = {
     host: ['监听地址', 'text', '例如 0.0.0.0；保存后需重建容器'], port: ['监听端口', 'number', '1–65535；保存后需重建容器'], web_password: ['网页管理密码', 'password', '留空关闭密码，仅建议可信内网使用'],
-    local_root: ['本地同步目录', 'readonly', '相对于 storage 容器本地挂载根目录 /source；通过“选择本地目录”设置'], target_path: ['目标路径', 'readonly', '相对于 115 根目录；请通过“按路径选择目录”设置'], target_cid: ['目标目录 CID', 'readonly', '选中目录的 fid 作为配置 ID，根目录为 0'], preserve_tree: ['保留目录结构', 'boolean', '按本地相对路径创建云端目录'], cloud_page_size: ['云端分页大小', 'number', '每页读取的云端条目数，1–1000'], max_cloud_folders: ['云端目录上限', 'number', '最多可读取或创建的目录数量'], incremental_enabled: ['启用本地变更增量扫描', 'boolean', '只处理新增、修改、删除的视频文件；关闭后每次完整扫描本地目录（仍使用哈希缓存）'],
+    local_root: ['本地同步目录', 'readonly', '相对于 storage 容器本地挂载根目录 /source；通过“选择本地目录”设置'], target_path: ['目标路径', 'readonly', '相对于 115 根目录；请通过“按路径选择目录”设置'], target_cid: ['目标目录 CID', 'readonly', '选中目录的 fid 作为配置 ID，根目录为 0'], preserve_tree: ['保留目录结构', 'boolean', '按本地相对路径创建云端目录'], cloud_page_size: ['云端分页大小', 'number', '每页读取的云端条目数，1–1000'], max_cloud_folders: ['云端目录上限', 'number', '最多可读取或创建的目录数量'], incremental_enabled: ['启用本地变更增量扫描', 'boolean', '只处理新增、修改、删除的文件；关闭后每次完整扫描本地目录（仍使用哈希缓存）'],
     exclude_extensions: ['排除扩展名', 'array', '每行一个，保存时自动规范化为小写'], exclude_dir_keywords: ['排除目录关键字', 'array', '目录名包含任一关键字时跳过，每行一个'],
-    include_extensions: ['仅同步扩展名', 'array', '只上传这些扩展名的文件；默认只同步常见视频格式，可自行增删'], include_paths: ['仅同步子目录', 'array', '本地相对路径前缀，留空同步整个根目录；每行一个'], min_file_size_mb: ['最小文件大小（MB）', 'number', '0 表示不限制'], max_file_size_mb: ['最大文件大小（MB）', 'number', '0 表示不限制'], min_age_minutes: ['最小文件年龄（分钟）', 'number', '文件修改后需等待的分钟数，0 表示不限制'],
+    include_extensions: ['仅同步扩展名', 'array', '只上传这些扩展名的文件；默认预设常见视频格式，可自行增删，留空表示不限制扩展名、同步所有文件'], include_paths: ['仅同步子目录', 'array', '本地相对路径前缀，留空同步整个根目录；每行一个'], min_file_size_mb: ['最小文件大小（MB）', 'number', '0 表示不限制'], max_file_size_mb: ['最大文件大小（MB）', 'number', '0 表示不限制'], min_age_minutes: ['最小文件年龄（分钟）', 'number', '文件修改后需等待的分钟数，0 表示不限制'],
     'policies.overwrite_policy': ['同名覆盖规则', 'select', 'skip：云端同名不同内容时记为冲突并跳过；replace：先删除云端旧文件再上传', [['skip', '跳过（skip）'], ['replace', '覆盖（replace）']]],
     'policies.remote_delete': ['删除云端多余文件', 'boolean', '开启后，云端存在但本地已不存在的文件会在对齐阶段被删除；默认关闭'],
     'schedule.mode': ['定时模式', 'select', 'interval：按间隔运行；daily：每天固定时间运行', [['interval', '按间隔（interval）'], ['daily', '每天固定时间（daily）']]],
@@ -703,8 +703,8 @@ body.rail-collapsed .rail-fab{display:inline-flex}
   }
   function updateVersion() {
     const version = textOr(state.health && state.health.version, '—');
-    $('#sideVersion').textContent = '版本 ' + version + ' · 影视同步台';
-    document.title = '115 影视同步台' + (version !== '—' ? ' · v' + version : '');
+    $('#sideVersion').textContent = '版本 ' + version + ' · 本地文件同步器';
+    document.title = '115 本地文件同步器' + (version !== '—' ? ' · v' + version : '');
   }
   async function bootstrap() {
     saveToken(readToken());
@@ -922,7 +922,7 @@ body.rail-collapsed .rail-fab{display:inline-flex}
     const hasTask = Boolean(t.id);
     const badgeText = running ? '正在比对' : queued ? '等待同步完成' : hasTask ? compareStatusLabel(t) : '空闲';
     const tone = running ? 'info' : queued ? 'warn' : hasTask ? compareStatusTone(t.status) : '';
-    const active = running ? '正在扫描本地视频并核对 115 云端目录，只更新同步文件列表，不会上传文件。' : queued ? '同步任务进行中，比对已排队，将在同步完成后自动开始。' : '';
+    const active = running ? '正在扫描本地文件并核对 115 云端目录，只更新同步文件列表，不会上传文件。' : queued ? '同步任务进行中，比对已排队，将在同步完成后自动开始。' : '';
     return {
       badgeText, tone, active, hasTask,
       lastTime: hasTask ? formatTime(t.finished_at || t.started_at) : '—',
@@ -933,7 +933,7 @@ body.rail-collapsed .rail-fab{display:inline-flex}
       skipped: hasTask ? formatNumber(numberOr(t.skipped)) : '—',
       conflicts: hasTask ? formatNumber(numberOr(t.conflicts)) : '—',
       extra: hasTask ? formatNumber(numberOr(t.delete_cloud)) : '—',
-      message: hasTask ? textOr(t.message, compareStatusLabel(t)) : '点击“立即比对”扫描本地视频并与 115 云端目录核对差异，完成后直接更新同步文件列表。'
+      message: hasTask ? textOr(t.message, compareStatusLabel(t)) : '点击“立即比对”扫描本地文件并与 115 云端目录核对差异，完成后直接更新同步文件列表。'
     };
   }
   function renderCompareOverview(stats) {
@@ -1241,7 +1241,7 @@ body.rail-collapsed .rail-fab{display:inline-flex}
   }
   function compareItemLabel(item, stateName) {
     const labels = { pending: '待上传', uploading: '上传中', done: '已同步', failed: '失败', conflict: '冲突', skipped: '已存在', cloud_extra: '云端多出', deleted_cloud: '已删除云端多余' };
-    if (stateName === 'cloud_extra') return String(item.detail || '').includes('未开启') ? '云端多出（不删除）' : '云端多出（待删除）';
+    if (stateName === 'cloud_extra') return String(item.detail || '').includes('未开启') ? '云端多出（已忽略）' : '云端多出（待删除）';
     return labels[stateName] || textOr(stateName, '未知');
   }
   function compareItemTone(stateName) {

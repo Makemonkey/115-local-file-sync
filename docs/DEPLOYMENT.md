@@ -1,6 +1,6 @@
 # 部署指南
 
-本文档说明如何在群晖 NAS（Container Manager / Docker Compose）或普通 Linux 主机上部署“115 影视同步台”。
+本文档说明如何在群晖 NAS（Container Manager / Docker Compose）或普通 Linux 主机上部署“115 本地文件同步器”。
 
 ## 1. 部署前准备
 
@@ -9,15 +9,15 @@
 建议在 NAS 上创建独立部署目录，例如：
 
 ```text
-/volume1/docker/115-media-sync/
+/volume1/docker/115-local-file-sync/
 ├── docker-compose.yml       # 从本仓库复制（已参数化，不含真实地址）
 ├── .env                     # 本机私有配置，不提交 Git
 ├── data/                    # 控制台数据库与配置（容器内 /data）
 ├── storage-data/            # storage 数据与暂存（容器内 /data）
-└── source/                  # 可选：若视频目录不在其他共享目录，可作为源目录
+└── source/                  # 可选：若待同步文件不在其他共享目录，可作为源目录
 ```
 
-实际可把视频目录放在任意共享目录，例如 `/volume1/video`；在 `.env` 中通过 `SYNC115_SOURCE_DIR` 指定即可。控制台容器会以只读方式把它挂载到 storage 的 `/source`。
+实际可把待同步文件目录放在任意共享目录，例如 `/volume1/files` 或 `/volume1/video`；在 `.env` 中通过 `SYNC115_SOURCE_DIR` 指定即可。控制台容器会以只读方式把它挂载到 storage 的 `/source`。
 
 ### 1.2 权限
 
@@ -46,9 +46,9 @@ cp .env.example .env
 | --- | --- | --- |
 | `SYNC115_BIND_ADDRESS` | Web 端口监听地址；局域网访问填 NAS 内网地址 | `192.168.x.x` 或 `127.0.0.1` |
 | `SYNC115_WEB_PORT` | 宿主机 Web 端口 | `1108` |
-| `SYNC115_DATA_DIR` | 控制台数据目录 | `/volume1/docker/115-media-sync/data` |
-| `SYNC115_SOURCE_DIR` | 本地视频源目录（只读挂载） | `/volume1/video` |
-| `SYNC115_STORAGE_DATA_DIR` | storage 数据目录 | `/volume1/docker/115-media-sync/storage-data` |
+| `SYNC115_DATA_DIR` | 控制台数据目录 | `/volume1/docker/115-local-file-sync/data` |
+| `SYNC115_SOURCE_DIR` | 本地待同步文件源目录（只读挂载） | `/volume1/files` 或 `/volume1/video` |
+| `SYNC115_STORAGE_DATA_DIR` | storage 数据目录 | `/volume1/docker/115-local-file-sync/storage-data` |
 | `SYNC115_UID` / `SYNC115_GID` | 容器运行用户 | `1026` / `101` |
 | `SYNC115_INTERNAL_TOKEN` | App 与 storage 内部通信令牌，必须为随机长字符串 | `openssl rand -hex 32` |
 | `SYNC115_BASE_IMAGE` 等 | 无法直连 Docker Hub 时的镜像源 | 见 `.env.example` |
@@ -100,7 +100,7 @@ docker compose down
 3. 进入“同步配置 → 同步目录与目标”：
    - 本地挂载目录：选择 `/`（即容器的 `/source` 挂载根）或按路径选择子目录。
    - 云端目标目录：点击“按路径选择”，选择 115 网盘中的目标文件夹，确认后保存。
-4. 在“文件过滤与排除”确认扩展名白名单为视频格式（默认已包含常见视频扩展名）。
+4. 按需调整“文件过滤与排除”：默认扩展名白名单预设常见视频格式；同步其他类型文件时添加对应扩展名，或清空“仅同步扩展名”白名单以同步所有文件。
 5. 进入“工作台”，点击“目录比对”卡片的“立即比对”。
 6. 在“任务队列 → 比对任务”查看比对结果列表、待上传数量和冲突项。
 7. 确认无误后点击“开始同步”。首次全量比对和首批上传可能因 115 接口限速耗时较长，请耐心等待。
@@ -119,7 +119,7 @@ docker compose down
 
 ```bash
 docker compose stop
-tar -czf 115-media-sync-data-backup.tar.gz data .env
+tar -czf 115-local-file-sync-data-backup.tar.gz data .env
 docker compose start
 ```
 
@@ -162,12 +162,14 @@ docker compose logs -f --tail=100 sync115
 - 若网络不稳定或出现限流冷却，请等待冷却结束再试。
 - “比对任务”会实时显示正在运行，完成后可在比对结果列表查看。
 
-### 7.3 比对结果为空或待上传为 0
+### 7.3 比对结果为空或待上传数量与预期不符
 
 - 检查本地挂载目录是否正确（选择 `/` 代表整个 `/source`）。
-- 检查“文件过滤与排除”的扩展名、路径包含、大小与时间过滤是否把视频过滤掉了。
-- 检查云端目标目录是否选择正确。
-- 若云端已存在同名且大小/哈希一致的文件，会被计为“已存在/过滤”，不会进入待上传队列。
+- 检查“文件过滤与排除”的扩展名、路径包含、大小与时间过滤是否把目标文件过滤掉了。
+- 检查云端目标目录是否选择正确；比对以目标目录下的相对路径为准。
+- 本地与云端都存在同名且内容一致的文件会被计为“已存在/过滤”，不会进入待上传队列。
+- 本地不存在、仅云端存在的文件会显示为“云端多出”，默认只忽略、不下载、不删除；可在比对结果中按状态筛选查看，未开启删除策略时不会删除云端文件。
+- 本地有、云端没有的文件会显示为“待上传”；重复执行比对不会把已有的待上传任务清零，最新比对汇总会包含这些待上传文件。
 
 ### 7.4 上传失败或账号冷却
 

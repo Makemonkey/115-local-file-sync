@@ -51,7 +51,7 @@ def _browse_id(path: str) -> str:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     os.chmod(db.path, 0o600)
-    db.log("INFO", f"115 影视同步台 v{VERSION} 启动")
+    db.log("INFO", f"115 本地文件同步器 v{VERSION} 启动")
     await monitor.start()
     try:
         await storage.restore_authorization()
@@ -74,7 +74,7 @@ async def lifespan(app: FastAPI):
         await ai_assistant.close()
 
 
-app = FastAPI(title="115 影视同步台", version=VERSION, lifespan=lifespan, docs_url=None, redoc_url=None)
+app = FastAPI(title="115 本地文件同步器", version=VERSION, lifespan=lifespan, docs_url=None, redoc_url=None)
 
 
 @app.middleware("http")

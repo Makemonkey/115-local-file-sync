@@ -80,7 +80,7 @@ class AccountMonitor:
         self.state["detail"] = detail
         self._save()
         if status == "auth_expired" and previous != "auth_expired":
-            self._notify("auth_expired", "115 影视同步台 授权失效，请重新扫码", detail)
+            self._notify("auth_expired", "115 本地文件同步器 授权失效，请重新扫码", detail)
         if status == "throttled":
             cooldown_until = float(self.state.get("cooldown_until") or 0)
             if cooldown_until and cooldown_until != self._notified_cooldown_until:

@@ -418,7 +418,7 @@ class SyncService:
         self.compare_busy = True
         self.compare_task_id = task_id
         if is_full:
-            self.db.log("INFO", "开始全量目录比对：正在扫描本地视频并读取 115 云端目录，云端目录较多时可能需要几分钟")
+            self.db.log("INFO", "开始全量目录比对：正在扫描本地文件并读取 115 云端目录，云端目录较多时可能需要几分钟")
         else:
             self.db.log("INFO", "开始增量目录比对：正在核对本地变化与 115 云端目录")
         compare_result: dict[str, Any] = {
@@ -485,7 +485,7 @@ class SyncService:
                 if rel in {"", "."} or rel.startswith("/") or ".." in PurePosixPath(rel).parts:
                     continue
                 cloud_files[rel] = (int(item.get("size") or 0), str(item.get("sha1") or ""))
-            todo, skipped, conflicts, delete_paths = await self.plan(local, cloud_files, target_cid, target_path)
+            todo, skipped, conflicts, delete_paths, cloud_extra = await self.plan(local, cloud_files, target_cid, target_path)
             deleted_cloud = 0
             if config["policies"]["remote_delete"] and delete_paths and not config["advanced"]["dry_run"]:
                 deleted_cloud = await self.storage.delete_paths(delete_paths)
@@ -496,18 +496,21 @@ class SyncService:
                         ("已删除云端多余文件", now()),
                     )
             message = f"{mode_label}与云端比对完成：本地 {len(local)} 个，云端 {len(cloud_files)} 个，待上传 {todo}，已存在或过滤 {skipped}，冲突 {conflicts}"
-            if delete_paths:
-                message += f"，云端多出 {len(delete_paths)} 个"
+            if cloud_extra:
+                if config["policies"]["remote_delete"] and delete_paths:
+                    if config["advanced"]["dry_run"]:
+                        message += f"，云端多出 {cloud_extra} 个（演练模式未删除）"
+                    else:
+                        message += f"，云端多出 {cloud_extra} 个（已删除 {deleted_cloud} 个）"
+                else:
+                    message += f"，云端多出 {cloud_extra} 个（已忽略，不下载不删除）"
             self.db.log("INFO", message)
-            summary_message = message
-            if delete_paths and deleted_cloud:
-                summary_message = message + f"（已删除 {deleted_cloud} 个）"
             self.db.update_compare_task(
                 task_id, status="completed", finished_at=now(), scanned=len(local),
                 changed_files=(len(local) if is_full else len(changed_files)),
                 deleted=len(deleted_present), cloud_count=len(cloud_files), todo=todo,
-                skipped=skipped, conflicts=conflicts, delete_cloud=len(delete_paths),
-                message=summary_message,
+                skipped=skipped, conflicts=conflicts, delete_cloud=cloud_extra,
+                message=message,
             )
             compare_result.update({
                 "changed": True,
@@ -548,7 +551,7 @@ class SyncService:
             self.compare_busy = False
             self.compare_task_id = None
 
-    async def plan(self, local: list[dict[str, Any]], cloud_files: dict[str, tuple[int, str]], target_cid: str, target_path: str) -> tuple[int, int, int, list[str]]:
+    async def plan(self, local: list[dict[str, Any]], cloud_files: dict[str, tuple[int, str]], target_cid: str, target_path: str) -> tuple[int, int, int, list[str], int]:
         config = self.db.get_config()
         preserve = config["storage"]["preserve_tree"]
         overwrite_policy = config["policies"]["overwrite_policy"]
@@ -629,7 +632,14 @@ class SyncService:
                     record_item(rel, target_rel, item["size"], "skipped", "云端已存在")
                     continue
                 if done and done["state"] in {"pending", "uploading", "failed"}:
+                    if done["state"] == "failed":
+                        conn.execute(
+                            "UPDATE jobs SET state='pending',progress=0,action='',last_error='',updated_at=? "
+                            "WHERE rel_path=? AND target_cid=? AND target_path=?",
+                            (now(), rel, target_cid, target_path),
+                        )
                     record_item(rel, target_rel, item["size"], "pending", "待上传")
+                    pending += 1
                     continue
                 conn.execute(
                     "INSERT INTO jobs(rel_path,target_cid,target_path,state,size,action,method,created_at,updated_at) "
@@ -640,6 +650,7 @@ class SyncService:
                 record_item(rel, target_rel, item["size"], "pending", "待上传")
                 pending += 1
             delete_paths: list[str] = []
+            cloud_extra = 0
             protected = {
                 (item["rel_path"] if preserve else PurePosixPath(item["rel_path"]).name)
                 for item in local
@@ -647,16 +658,17 @@ class SyncService:
             for cloud_rel in sorted(cloud_files):
                 if cloud_rel in protected:
                     continue
+                cloud_extra += 1
                 if config["policies"]["remote_delete"]:
                     delete_paths.append(join_target_path(target_path, cloud_rel))
                     detail = "云端多出，待删除"
                 else:
-                    detail = "云端多出（未开启删除策略）"
+                    detail = "云端多出（未开启删除策略，仅忽略，不下载）"
                 conn.execute(
                     "INSERT INTO compare_items(rel_path,target_rel,size,status,detail,updated_at) VALUES(?,?,?,?,?,?)",
                     (cloud_rel, cloud_rel, int(cloud_files[cloud_rel][0]), "cloud_extra", detail, timestamp),
                 )
-        return pending, skipped, conflicts, delete_paths
+        return pending, skipped, conflicts, delete_paths, cloud_extra
 
     async def ensure_directories(self, jobs: list[dict[str, Any]], target_path: str) -> None:
         if not self.db.get_config()["storage"]["preserve_tree"]:
@@ -889,11 +901,11 @@ class SyncService:
         try:
             summary = f"待处理 {todo}，完成 {done}，失败 {failed}，跳过 {skipped}，冲突 {conflicts}；{message}"
             if status == "completed":
-                event, title = "success", "115 影视同步台 同步完成"
+                event, title = "success", "115 本地文件同步器 同步完成"
             elif auth_failure:
-                event, title = "auth_expired", "115 影视同步台 授权失效，请重新扫码"
+                event, title = "auth_expired", "115 本地文件同步器 授权失效，请重新扫码"
             else:
-                event, title = "failure", "115 影视同步台 同步失败"
+                event, title = "failure", "115 本地文件同步器 同步失败"
             task = asyncio.create_task(notify.send(self.db, event, title, summary))
             self._cancel_tasks.add(task)
             task.add_done_callback(self._cancel_tasks.discard)
