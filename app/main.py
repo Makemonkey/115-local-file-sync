@@ -426,6 +426,36 @@ async def compare_result(limit: int = Query(default=10000, ge=1, le=20000)):
     }
 
 
+@app.post("/api/compare/item/delete", dependencies=[Depends(require_admin)])
+async def compare_item_delete(request: Request):
+    data = body_dict(await request.json())
+    rel_path = str(data.get("rel_path") or "").strip()
+    if not rel_path:
+        raise HTTPException(status_code=422, detail="缺少文件路径")
+    if sync.busy or sync.compare_busy:
+        raise HTTPException(status_code=409, detail="请先等待同步或目录比对结束")
+    config = db.get_config()
+    target_path = normalize_target_path(config["storage"]["target_path"])
+    target_cid = str(config["storage"].get("target_cid") or "0")
+    try:
+        result = db.remove_compare_item(rel_path, target_path, target_cid)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"ok": True, **result}
+
+
+@app.post("/api/compare/item/sync", dependencies=[Depends(require_admin)])
+async def compare_item_sync(request: Request):
+    data = body_dict(await request.json())
+    rel_path = str(data.get("rel_path") or "").strip()
+    if not rel_path:
+        raise HTTPException(status_code=422, detail="缺少文件路径")
+    result = await sync.start_single(rel_path)
+    if not result.get("ok"):
+        raise HTTPException(status_code=409, detail=str(result.get("error") or "无法立即同步"))
+    return {"ok": True}
+
+
 @app.post("/api/sync/start", dependencies=[Depends(require_admin)])
 async def sync_start():
     if sync.busy:

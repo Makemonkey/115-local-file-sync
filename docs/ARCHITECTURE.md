@@ -149,6 +149,8 @@ flowchart LR
 | `POST /api/compare/start` | 触发目录比对；同步进行中时返回 `queued: true` 并排队 |
 | `GET /api/compare/tasks` | 比对任务记录列表与当前运行/排队状态 |
 | `GET /api/compare/result` | 最近一次比对结果明细（支持 `limit`，默认最多 10000 条）与总数/计数 |
+| `POST /api/compare/item/sync` | 对单条待上传/失败任务立即执行一次上传；忽略上传间隔与时间窗，仍遵守冷却、预算与每日上限 |
+| `POST /api/compare/item/delete` | 仅从最近比对结果和待上传队列移除条目，不删除本地或云端文件 |
 | `POST /api/sync/start` | 开始同步；队列为空时返回 409；比对进行中会排队等待 |
 | `POST /api/sync/pause` / `resume` / `stop` | 暂停、继续、停止同步 |
 | `GET /api/jobs`、`POST /api/jobs/retry`、`DELETE /api/jobs` | 查询、重试失败/冲突、清理同步任务 |
@@ -199,7 +201,7 @@ storage 仅监听内部网络，所有 `/v1/*` 请求都要求 `X-Internal-Token
 - 单文件 `app/static/index.html`，包含内联 CSS 与原生 JavaScript，无前端构建步骤。
 - 左侧导航：工作台、任务队列、账号与风控、同步配置、系统维护。
 - 工作台：关键状态条、目录比对卡片、同步上传卡片、统计与最近运行。
-- 任务队列：`比对任务`（比对结果列表 + 比对任务记录）与 `同步任务`（运行控制 + 队列列表）两个页签。
+- 任务队列：`比对任务`（比对结果列表 + 比对任务记录，每行提供“立即同步”“删除”操作）与 `同步任务`（运行控制 + 队列列表）两个页签。
 - 右侧可收起实时轨：目录比对/同步上传快捷操作、当前状态、比对任务队列、同步任务队列、运行日志。
 - 全系统悬浮 AI 助手：右下角悬浮按钮打开小窗，不占用独立页面。
 - 轮询：实时轨展开时每 3 秒刷新 overview/jobs/logs/compare tasks，每 15 秒刷新 AI 状态；只在需要时请求较重数据。

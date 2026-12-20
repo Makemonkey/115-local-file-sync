@@ -280,7 +280,7 @@ body.rail-collapsed .rail-fab{display:inline-flex}
           <div class="panel section-gap">
             <div class="panel-head"><span class="panel-title">比对结果列表</span><span class="panel-sub" id="compareResultMeta">最近一次比对</span></div>
             <div class="toolbar"><label for="compareStatusFilter">状态筛选</label><select id="compareStatusFilter"><option value="all">全部状态</option><option value="pending">待上传</option><option value="uploading">上传中</option><option value="done">已同步</option><option value="skipped">已存在</option><option value="conflict">冲突</option><option value="failed">失败</option><option value="cloud_extra">云端多出</option><option value="deleted_cloud">已删除云端多余</option></select><div class="search"><svg class="icon"><use href="#i-search"/></svg><input class="input" id="compareSearch" placeholder="搜索文件路径或说明" aria-label="搜索比对结果"></div></div>
-            <div class="table-wrap compare-table-wrap"><table><thead><tr><th scope="col">文件路径</th><th scope="col">状态</th><th scope="col">大小</th><th scope="col">说明</th><th scope="col">更新时间</th></tr></thead><tbody id="compareBody"></tbody></table></div>
+            <div class="table-wrap compare-table-wrap"><table><thead><tr><th scope="col">文件路径</th><th scope="col">状态</th><th scope="col">大小</th><th scope="col">说明</th><th scope="col">更新时间</th><th scope="col">操作</th></tr></thead><tbody id="compareBody"></tbody></table></div>
             <div class="table-foot"><span id="compareCount" role="status">正在加载比对结果…</span><span class="right" id="compareResultSummary"></span></div>
           </div>
           <div class="panel section-gap">
@@ -1262,7 +1262,7 @@ body.rail-collapsed .rail-fab{display:inline-flex}
       return (filter === 'all' || entry.stateName === filter) && (!query || path.toLowerCase().includes(query) || safeErrorText(entry.item.last_error || '').toLowerCase().includes(query));
     });
     if (!filtered.length) {
-      const empty = element('tr'); const cell = element('td', 'empty'); cell.colSpan = 5;
+      const empty = element('tr'); const cell = element('td', 'empty'); cell.colSpan = 6;
       cell.append(icon('files'), element('p', '', items.length ? '没有符合筛选条件的比对结果' : '暂无比对结果，请点击“立即比对”生成差异列表'));
       empty.append(cell); $('#compareBody').replaceChildren(empty);
     } else {
@@ -1275,7 +1275,35 @@ body.rail-collapsed .rail-fab{display:inline-flex}
         if (item.method && stateName === 'done') stateCell.append(element('div', 'dim tiny', '方式：' + String(item.method)));
         let detail = item.last_error ? safeErrorText(item.last_error) : textOr(item.detail, '');
         const detailCell = element('td'); const detailText = element('span', '', detail || '—'); detailText.title = detail; detailCell.append(detailText);
-        row.append(pathCell, stateCell, element('td', 'num', formatSize(item.size)), detailCell, element('td', 'num', formatTime(item.job_updated_at || item.compared_at)));
+        const actionCell = element('td');
+        const actions = element('div'); actions.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap';
+        const syncButton = element('button', 'btn ghost small', '立即同步'); syncButton.type = 'button';
+        const deleteButton = element('button', 'btn ghost small', '删除'); deleteButton.type = 'button';
+        const syncDisabled = stateName === 'uploading' ? '文件正在上传中'
+          : (stateName === 'done' || stateName === 'skipped') ? '云端已存在，无需再次上传'
+          : stateName === 'conflict' ? '冲突项需先处理覆盖策略'
+          : (stateName === 'cloud_extra' || stateName === 'deleted_cloud') ? '本地没有对应文件'
+          : (stateName === 'pending' || stateName === 'failed') ? '' : '当前状态不支持立即同步';
+        if (syncDisabled) { syncButton.disabled = true; syncButton.title = syncDisabled; }
+        else {
+          syncButton.title = '只立即上传该文件，忽略上传间隔与时间窗，仍遵守账号冷却与每日上限';
+          syncButton.addEventListener('click', () => runBusy(syncButton, async () => {
+            await post('/api/compare/item/sync', { rel_path: relPath });
+            showToast('已开始立即同步：' + relPath);
+            await Promise.allSettled([loadCompareResult(), loadCompareTasks(), loadOverview(), loadJobs()]);
+          }, '同步中…'));
+        }
+        if (stateName === 'uploading') { deleteButton.disabled = true; deleteButton.title = '文件正在上传中，暂不能移除'; }
+        else {
+          deleteButton.title = '仅从当前比对列表和待上传队列移除，不删除本地或云端文件';
+          deleteButton.addEventListener('click', () => confirmAction('移除比对项', '仅从本次比对列表和待上传队列中移除，不会删除本地文件，也不会删除云端文件：' + relPath, '确认移除', async () => {
+            await post('/api/compare/item/delete', { rel_path: relPath });
+            showToast('已从当前列表和队列移除：' + relPath);
+            await Promise.allSettled([loadCompareResult(), loadCompareTasks(), loadOverview(), loadJobs()]);
+          }));
+        }
+        actions.append(syncButton, deleteButton); actionCell.append(actions);
+        row.append(pathCell, stateCell, element('td', 'num', formatSize(item.size)), detailCell, element('td', 'num', formatTime(item.job_updated_at || item.compared_at)), actionCell);
         return row;
       });
       $('#compareBody').replaceChildren(...rows);

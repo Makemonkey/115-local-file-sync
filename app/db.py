@@ -272,6 +272,46 @@ class Database:
             rows = conn.execute("SELECT status,COUNT(*) AS count FROM compare_items GROUP BY status").fetchall()
         return {row["status"]: int(row["count"]) for row in rows}
 
+    def remove_compare_item(self, rel_path: str, target_path: str, target_cid: str) -> dict[str, int]:
+        with self.transaction() as conn:
+            job = conn.execute(
+                "SELECT id,state FROM jobs WHERE rel_path=? AND target_cid=? AND target_path=?",
+                (rel_path, target_cid, target_path),
+            ).fetchone()
+            if job and job["state"] == "uploading":
+                raise ValueError("该文件正在上传中，暂时不能移除")
+            item_cur = conn.execute("DELETE FROM compare_items WHERE rel_path=?", (rel_path,))
+            job_cur = conn.execute(
+                "DELETE FROM jobs WHERE rel_path=? AND target_cid=? AND target_path=? "
+                "AND state IN ('pending','conflict','failed')",
+                (rel_path, target_cid, target_path),
+            )
+            rows = conn.execute("SELECT status,COUNT(*) AS count FROM compare_items GROUP BY status").fetchall()
+            counts = {row["status"]: int(row["count"]) for row in rows}
+            task = conn.execute("SELECT id FROM compare_tasks ORDER BY id DESC LIMIT 1").fetchone()
+            if task:
+                conn.execute(
+                    "UPDATE compare_tasks SET todo=?,skipped=?,conflicts=?,delete_cloud=? WHERE id=?",
+                    (counts.get("pending", 0), counts.get("skipped", 0), counts.get("conflict", 0), counts.get("cloud_extra", 0), task["id"]),
+                )
+        return {"removed_items": int(item_cur.rowcount), "removed_jobs": int(job_cur.rowcount)}
+
+    def get_job(self, rel_path: str, target_path: str, target_cid: str) -> dict[str, Any] | None:
+        with self._lock, self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM jobs WHERE rel_path=? AND target_cid=? AND target_path=?",
+                (rel_path, target_cid, target_path),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def reset_job(self, job_id: int) -> None:
+        with self.transaction() as conn:
+            conn.execute(
+                "UPDATE jobs SET state='pending',attempts=0,progress=0,rclone_job_id='',action='',method='',last_error='',updated_at=? "
+                "WHERE id=? AND state IN ('failed','pending')",
+                (now(), job_id),
+            )
+
     def pending_job_count(self, target_path: str) -> int:
         with self._lock, self.connect() as conn:
             row = conn.execute(
@@ -355,12 +395,19 @@ class Database:
         with self.transaction() as conn:
             conn.execute("UPDATE files SET sha1=?,preid=? WHERE rel_path=?", (sha1, preid, rel_path))
 
-    def next_jobs(self, target_path: str) -> list[dict[str, Any]]:
+    def next_jobs(self, target_path: str, only_rel: str | None = None) -> list[dict[str, Any]]:
         with self._lock, self.connect() as conn:
-            rows = conn.execute(
-                "SELECT j.*,f.mtime FROM jobs j LEFT JOIN files f ON f.rel_path=j.rel_path "
-                "WHERE j.target_path=? AND j.state='pending' ORDER BY j.id LIMIT 1000", (target_path,)
-            ).fetchall()
+            if only_rel:
+                rows = conn.execute(
+                    "SELECT j.*,f.mtime FROM jobs j LEFT JOIN files f ON f.rel_path=j.rel_path "
+                    "WHERE j.target_path=? AND j.state='pending' AND j.rel_path=? LIMIT 1",
+                    (target_path, only_rel),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT j.*,f.mtime FROM jobs j LEFT JOIN files f ON f.rel_path=j.rel_path "
+                    "WHERE j.target_path=? AND j.state='pending' ORDER BY j.id LIMIT 1000", (target_path,)
+                ).fetchall()
         return [dict(row) for row in rows]
 
     def retry_jobs(self) -> int:

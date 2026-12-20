@@ -97,6 +97,36 @@ class SyncService:
         self.stop_requested = False
         self.trigger.set()
 
+    async def start_single(self, rel_path: str) -> dict[str, Any]:
+        if self.busy:
+            return {"ok": False, "error": "已有同步任务正在运行，请稍后再试"}
+        if self.compare_busy:
+            return {"ok": False, "error": "目录比对进行中，请稍后再试"}
+        config = self.db.get_config()
+        target_path = normalize_target_path(config["storage"]["target_path"])
+        target_cid = str(config["storage"].get("target_cid") or "0")
+        job = self.db.get_job(rel_path, target_path, target_cid)
+        if not job:
+            return {"ok": False, "error": "该文件不在待上传队列中"}
+        if job["state"] == "failed":
+            self.db.reset_job(job["id"])
+        elif job["state"] != "pending":
+            return {"ok": False, "error": "该文件当前状态不能立即同步，仅待上传或失败任务支持立即同步"}
+        self.busy = True
+        self.paused = False
+        self.stop_requested = False
+        task = asyncio.create_task(self._run_single(rel_path))
+        self._cancel_tasks.add(task)
+        task.add_done_callback(self._cancel_tasks.discard)
+        return {"ok": True}
+
+    async def _run_single(self, rel_path: str) -> None:
+        try:
+            await self.run_cycle(manual=True, only_rel=rel_path, reserved=True)
+        except Exception as exc:
+            self.db.log("ERROR", f"立即同步异常：{self.storage.sanitize(exc)}")
+            self.busy = False
+
     async def pause(self) -> None:
         self.paused = True
 
@@ -762,8 +792,8 @@ class SyncService:
         self.db.increment_uploads()
         self.db.log("INFO", f"上传完成（{method}）：任务 ID {job['id']}")
 
-    async def run_cycle(self, *, manual: bool = False) -> None:
-        if self.busy:
+    async def run_cycle(self, *, manual: bool = False, only_rel: str | None = None, reserved: bool = False) -> None:
+        if self.busy and not reserved:
             return
         self.busy = True
         run_id: int | None = None
@@ -777,7 +807,7 @@ class SyncService:
             schedule = config["schedule"]
             limits = config["limits"]
             target_path = normalize_target_path(config["storage"]["target_path"])
-            jobs = self.db.next_jobs(target_path)
+            jobs = self.db.next_jobs(target_path, only_rel=only_rel)
             if not jobs:
                 return
             counts = self.db.job_counts()
@@ -796,6 +826,8 @@ class SyncService:
             run_id = self.db.create_run()
             self.run_id = run_id
             self.db.update_run(run_id, scanned=self.db.total_files(), todo=todo, skipped=skipped, cloud_count=0)
+            if only_rel:
+                self.db.log("INFO", f"立即同步指定文件：{PurePosixPath(only_rel).name}")
             if not config["advanced"]["dry_run"]:
                 await self.ensure_directories(jobs, target_path)
             max_run = int(limits.get("max_uploads_per_run") or 0)
@@ -816,7 +848,7 @@ class SyncService:
                     message = f"已达到每日上传上限 {max_day}"
                     deferred = True
                     break
-                if self._next_upload_at > 0:
+                if self._next_upload_at > 0 and not only_rel:
                     remaining_wait = self._next_upload_at - time.monotonic()
                     if remaining_wait > 0:
                         if not manual and schedule.get("enabled") and schedule.get("window_enabled"):
@@ -863,7 +895,10 @@ class SyncService:
                     if not success:
                         failed += 1
                         await self._set_job(job["id"], state="failed", progress=0, last_error="超过最大重试次数", updated_at=now())
-                self._next_upload_at = time.monotonic() + self._upload_wait_seconds(schedule, limits)
+                if only_rel:
+                    self._next_upload_at = 0.0
+                else:
+                    self._next_upload_at = time.monotonic() + self._upload_wait_seconds(schedule, limits)
             if not message:
                 message = "同步完成"
         except asyncio.CancelledError:
