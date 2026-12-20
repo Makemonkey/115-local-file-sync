@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from pathlib import PurePosixPath
 from typing import Any
 
-from . import notify
+from . import ai_assistant, notify
 from .cloud115 import AuthRequired, CloudError, RateLimited
 from .db import Database, now
 from .health import AccountMonitor
@@ -19,6 +19,18 @@ from .storage import join_target_path, normalize_target_path
 def normalize_path(value: str) -> str:
     value = unicodedata.normalize("NFC", value).replace("\\", "/")
     return str(PurePosixPath(value))
+
+
+def _normalized_stem_key(rel_path: str) -> tuple[str, str]:
+    name = PurePosixPath(rel_path).name
+    stem, dot, ext = name.rpartition(".")
+    if not dot:
+        stem, ext = name, ""
+    value = unicodedata.normalize("NFKC", stem).lower()
+    value = re.sub(r"[\(\[（【][^)\]）】]{0,40}(?:19|20)\d{2}[^)\]）】]{0,40}[\)\]）】]", "", value)
+    value = re.sub(r"(?:19|20)\d{2}", "", value)
+    value = re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", value)
+    return value, ext.lower()
 
 
 class SyncService:
@@ -515,7 +527,7 @@ class SyncService:
                 if rel in {"", "."} or rel.startswith("/") or ".." in PurePosixPath(rel).parts:
                     continue
                 cloud_files[rel] = (int(item.get("size") or 0), str(item.get("sha1") or ""))
-            todo, skipped, conflicts, delete_paths, cloud_extra = await self.plan(local, cloud_files, target_cid, target_path)
+            todo, skipped, conflicts, delete_paths, cloud_extra, duplicates = await self.plan(local, cloud_files, target_cid, target_path)
             deleted_cloud = 0
             if config["policies"]["remote_delete"] and delete_paths and not config["advanced"]["dry_run"]:
                 deleted_cloud = await self.storage.delete_paths(delete_paths)
@@ -526,6 +538,8 @@ class SyncService:
                         ("已删除云端多余文件", now()),
                     )
             message = f"{mode_label}与云端比对完成：本地 {len(local)} 个，云端 {len(cloud_files)} 个，待上传 {todo}，已存在或过滤 {skipped}，冲突 {conflicts}"
+            if duplicates:
+                message += f"（其中跨目录/改名识别 {duplicates} 个）"
             if cloud_extra:
                 if config["policies"]["remote_delete"] and delete_paths:
                     if config["advanced"]["dry_run"]:
@@ -581,7 +595,106 @@ class SyncService:
             self.compare_busy = False
             self.compare_task_id = None
 
-    async def plan(self, local: list[dict[str, Any]], cloud_files: dict[str, tuple[int, str]], target_cid: str, target_path: str) -> tuple[int, int, int, list[str], int]:
+    async def _match_cloud_duplicates(
+        self,
+        items: list[dict[str, Any]],
+        cloud_files: dict[str, tuple[int, str]],
+        exact_cloud: set[str],
+        config: dict[str, Any],
+    ) -> tuple[dict[str, tuple[str, str]], dict[str, int]]:
+        matches: dict[str, tuple[str, str]] = {}
+        stats = {"rule": 0, "ai": 0, "ai_skipped": 0, "ai_failed": 0}
+        if not items:
+            return matches, stats
+        cloud_by_size: dict[int, list[str]] = {}
+        for cloud_rel, (size, _sha1) in cloud_files.items():
+            if cloud_rel in exact_cloud:
+                continue
+            cloud_by_size.setdefault(int(size), []).append(cloud_rel)
+        for pool in cloud_by_size.values():
+            pool.sort()
+        used_cloud: set[str] = set()
+        ai_groups: list[dict[str, Any]] = []
+        for item in sorted(items, key=lambda value: str(value.get("rel_path") or "")):
+            rel = str(item["rel_path"])
+            pool = [cloud_rel for cloud_rel in cloud_by_size.get(int(item["size"]), []) if cloud_rel not in used_cloud]
+            if not pool:
+                continue
+            local_name = PurePosixPath(rel).name
+            exact = [cloud_rel for cloud_rel in pool if PurePosixPath(cloud_rel).name == local_name]
+            picked = ""
+            kind = ""
+            if len(exact) == 1:
+                picked, kind = exact[0], "文件名与大小相同，仅目录不同"
+            else:
+                local_norm, local_ext = _normalized_stem_key(rel)
+                normalized: list[str] = []
+                if local_norm:
+                    for cloud_rel in pool:
+                        cloud_norm, cloud_ext = _normalized_stem_key(cloud_rel)
+                        if cloud_norm == local_norm and cloud_ext == local_ext:
+                            normalized.append(cloud_rel)
+                if len(normalized) == 1:
+                    picked, kind = normalized[0], "目录或文件名格式不同，大小相同"
+                else:
+                    candidates = exact if len(exact) > 1 else (normalized if len(normalized) > 1 else pool)
+                    ai_groups.append({"rel": rel, "size": int(item["size"]), "candidates": candidates[:8]})
+                    continue
+            used_cloud.add(picked)
+            matches[rel] = (picked, f"云端已有相同文件（{kind}）：{picked}")
+            stats["rule"] += 1
+        ai_cfg = config.get("ai") or {}
+        ai_ready = bool(
+            ai_cfg.get("enabled")
+            and ai_cfg.get("compare_match", True)
+            and ai_cfg.get("base_url")
+            and ai_cfg.get("model")
+            and ai_cfg.get("api_key")
+        )
+        if ai_groups:
+            if not ai_ready:
+                stats["ai_skipped"] = len(ai_groups)
+            else:
+                limited = ai_groups[:200]
+                stats["ai_skipped"] = len(ai_groups) - len(limited)
+                for offset in range(0, len(limited), 20):
+                    batch = limited[offset:offset + 20]
+                    request_items = [
+                        {"id": index, "local": group["rel"], "size": group["size"], "candidates": group["candidates"]}
+                        for index, group in enumerate(batch)
+                    ]
+                    try:
+                        mapping = await ai_assistant.match_duplicates(ai_cfg, request_items)
+                    except Exception as exc:
+                        stats["ai_failed"] = 1
+                        self.db.log("WARNING", f"AI 比对匹配失败，剩余文件按待上传处理：{self.storage.sanitize(exc)}")
+                        break
+                    for local_id, cloud_index in mapping.items():
+                        if local_id < 0 or local_id >= len(batch):
+                            continue
+                        group = batch[local_id]
+                        candidates = group["candidates"]
+                        if cloud_index < 0 or cloud_index >= len(candidates):
+                            continue
+                        cloud_rel = candidates[cloud_index]
+                        rel = group["rel"]
+                        if rel in matches or cloud_rel in used_cloud:
+                            continue
+                        used_cloud.add(cloud_rel)
+                        matches[rel] = (cloud_rel, f"AI 识别云端已有相同文件：{cloud_rel}")
+                        stats["ai"] += 1
+        if stats["rule"] or stats["ai"] or stats["ai_skipped"] or stats["ai_failed"]:
+            summary = f"重复文件识别：规则匹配 {stats['rule']} 个"
+            if stats["ai"]:
+                summary += f"，AI 识别 {stats['ai']} 个"
+            if stats["ai_skipped"]:
+                summary += f"，未交由 AI 判断 {stats['ai_skipped']} 个（AI 未启用或超出上限）"
+            if stats["ai_failed"]:
+                summary += "，AI 调用失败已回退"
+            self.db.log("INFO", summary)
+        return matches, stats
+
+    async def plan(self, local: list[dict[str, Any]], cloud_files: dict[str, tuple[int, str]], target_cid: str, target_path: str) -> tuple[int, int, int, list[str], int, int]:
         config = self.db.get_config()
         preserve = config["storage"]["preserve_tree"]
         overwrite_policy = config["policies"]["overwrite_policy"]
@@ -591,6 +704,25 @@ class SyncService:
         target_owner: dict[str, str] = {}
         selected_rels = {item["rel_path"] for item in selected}
         timestamp = now()
+        target_counts: dict[str, int] = {}
+        for item in selected:
+            target_rel = item["rel_path"] if preserve else PurePosixPath(item["rel_path"]).name
+            target_counts[target_rel] = target_counts.get(target_rel, 0) + 1
+        exact_cloud: set[str] = set()
+        match_candidates: list[dict[str, Any]] = []
+        for item in selected:
+            rel = item["rel_path"]
+            target_rel = rel if preserve else PurePosixPath(rel).name
+            if target_rel in cloud_files:
+                exact_cloud.add(target_rel)
+                continue
+            if target_counts.get(target_rel, 0) > 1:
+                continue
+            if any(parent.as_posix() in cloud_files for parent in PurePosixPath(target_rel).parents if parent.as_posix() != "."):
+                continue
+            match_candidates.append(item)
+        matches, _match_stats = await self._match_cloud_duplicates(match_candidates, cloud_files, exact_cloud, config)
+        matched_cloud = {cloud_rel for cloud_rel, _detail in matches.values()}
         with self.db.transaction() as conn:
             conn.execute("DELETE FROM compare_items")
             stale_rows = conn.execute(
@@ -651,6 +783,18 @@ class SyncService:
                     record_item(rel, target_rel, item["size"], "conflict", reason)
                     conflicts += 1
                     continue
+                match = matches.get(rel)
+                if match and not conflict_reason:
+                    _cloud_rel, detail = match
+                    if done and done["state"] in {"pending", "failed", "conflict"}:
+                        conn.execute(
+                            "UPDATE jobs SET state='done',progress=100,action='',last_error='',updated_at=? "
+                            "WHERE rel_path=? AND target_cid=? AND target_path=?",
+                            (now(), rel, target_cid, target_path),
+                        )
+                    record_item(rel, target_rel, item["size"], "skipped", detail)
+                    skipped += 1
+                    continue
                 if target_rel in cloud_files:
                     skipped += 1
                     if done and done["state"] in {"pending", "failed", "conflict"}:
@@ -684,7 +828,7 @@ class SyncService:
             protected = {
                 (item["rel_path"] if preserve else PurePosixPath(item["rel_path"]).name)
                 for item in local
-            }
+            } | matched_cloud
             for cloud_rel in sorted(cloud_files):
                 if cloud_rel in protected:
                     continue
@@ -698,7 +842,7 @@ class SyncService:
                     "INSERT INTO compare_items(rel_path,target_rel,size,status,detail,updated_at) VALUES(?,?,?,?,?,?)",
                     (cloud_rel, cloud_rel, int(cloud_files[cloud_rel][0]), "cloud_extra", detail, timestamp),
                 )
-        return pending, skipped, conflicts, delete_paths, cloud_extra
+        return pending, skipped, conflicts, delete_paths, cloud_extra, len(matches)
 
     async def ensure_directories(self, jobs: list[dict[str, Any]], target_path: str) -> None:
         if not self.db.get_config()["storage"]["preserve_tree"]:

@@ -86,6 +86,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "ai": {
         "enabled": False,
+        "compare_match": True,
         "base_url": "",
         "model": "",
         "api_key": "",
@@ -329,7 +330,7 @@ def validate_config(raw: dict[str, Any]) -> dict[str, Any]:
     if health["request_budget_per_day"] < health["request_budget_per_hour"]:
         raise ValueError("每日访问预算不能小于每小时访问预算")
 
-    for key in ("enabled", "share_logs"):
+    for key in ("enabled", "compare_match", "share_logs"):
         if not isinstance(ai[key], bool):
             raise ValueError("AI 配置开关必须是布尔值")
     for key, maximum in (("base_url", 2048), ("model", 200), ("api_key", 4096)):
