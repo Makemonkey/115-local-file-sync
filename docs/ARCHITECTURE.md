@@ -153,6 +153,7 @@ flowchart LR
 | `GET /api/compare/result` | 最近一次比对结果明细（支持 `limit`，默认最多 10000 条）与总数/计数 |
 | `POST /api/compare/item/sync` | 对单条待上传/失败任务立即执行一次上传；忽略上传间隔与时间窗，仍遵守冷却、预算与每日上限 |
 | `POST /api/compare/item/delete` | 仅从最近比对结果和待上传队列移除条目，不删除本地或云端文件 |
+| `POST /api/cloud/folder/rename` | 按云端路径重命名单个文件夹（调用 storage `/v1/folders/rename`，校验目录、名称与同名冲突，不上传或删除文件） |
 | `POST /api/sync/start` | 开始同步；队列为空时返回 409；比对进行中会排队等待 |
 | `POST /api/sync/pause` / `resume` / `stop` | 暂停、继续、停止同步 |
 | `GET /api/jobs`、`POST /api/jobs/retry`、`DELETE /api/jobs` | 查询、重试失败/冲突、清理同步任务 |

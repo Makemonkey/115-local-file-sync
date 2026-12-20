@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -111,6 +113,66 @@ func (c *cloudClient) resolveDirCreate(ctx context.Context, dirPath string) (str
 func (c *cloudClient) ensureDirPath(ctx context.Context, dirPath string) (string, error) {
 	cid, _, err := c.resolveDirCreate(ctx, dirPath)
 	return cid, err
+}
+
+func (c *cloudClient) renameFolder(ctx context.Context, dirPath, newName string) (map[string]any, error) {
+	cleaned, err := cleanMountPath(dirPath)
+	if err != nil {
+		return nil, err
+	}
+	if cleaned == "/" {
+		return nil, errBadRequest("不能重命名根目录")
+	}
+	newName = strings.TrimSpace(newName)
+	if newName == "" || newName == "." || newName == ".." || len([]byte(newName)) > 255 || strings.ContainsAny(newName, "/\\\x00") {
+		return nil, errBadRequest("新目录名称无效")
+	}
+	parentPath := path.Dir(cleaned)
+	oldName := path.Base(cleaned)
+	parentID, err := c.resolveDir(ctx, parentPath)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := c.listDir(ctx, parentID)
+	if err != nil {
+		return nil, err
+	}
+	var target *cloudFile
+	for i := range entries {
+		if entries[i].Fn == oldName {
+			if !entries[i].IsDir() {
+				return nil, errBadRequest("目标不是云端目录：" + cleaned)
+			}
+			target = &entries[i]
+			break
+		}
+	}
+	if target == nil {
+		return nil, errBadRequest("云端目录不存在：" + cleaned)
+	}
+	if target.Fn == newName {
+		return map[string]any{"path": cleaned, "name": newName, "file_id": target.Fid, "changed": false}, nil
+	}
+	for _, entry := range entries {
+		if entry.Fn == newName && entry.Fid != target.Fid {
+			return nil, errBadRequest("同一目录下已存在同名文件或目录：" + newName)
+		}
+	}
+	var resp struct {
+		FileName flexString `json:"file_name"`
+	}
+	form := url.Values{"file_id": {target.Fid}, "file_name": {newName}, "star": {""}}
+	if err := c.authRequest(ctx, http.MethodPost, apiBaseURL+"/open/ufile/update", nil, form, &resp); err != nil {
+		return nil, err
+	}
+	c.clearListCache()
+	return map[string]any{
+		"path":      path.Join(parentPath, newName),
+		"name":      newName,
+		"file_id":   target.Fid,
+		"parent_id": parentID,
+		"changed":   true,
+	}, nil
 }
 
 func (c *cloudClient) browse(ctx context.Context, dirPath string) (map[string]any, error) {

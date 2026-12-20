@@ -550,6 +550,26 @@ async def browse(cid: str | None = Query(default=None, pattern=r"^\d{1,20}$"), p
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+@app.post("/api/cloud/folder/rename", dependencies=[Depends(require_admin)])
+async def cloud_folder_rename(request: Request):
+    payload = body_dict(await request.json())
+    path = normalize_target_path(str(payload.get("path") or ""))
+    new_name = str(payload.get("new_name") or "").strip()
+    if path == "/":
+        raise HTTPException(status_code=422, detail="不能重命名根目录")
+    if not new_name or new_name in {".", ".."} or "/" in new_name or "\\" in new_name or "\x00" in new_name or len(new_name.encode("utf-8")) > 255:
+        raise HTTPException(status_code=422, detail="新目录名称无效")
+    if sync.busy or sync.compare_busy:
+        raise HTTPException(status_code=409, detail="请先等待同步或目录比对结束")
+    try:
+        result = await storage.rename_folder(path, new_name)
+    except CloudError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if result.get("changed"):
+        db.log("INFO", f"已重命名云端目录：{path} → {new_name}")
+    return {"ok": True, **result}
+
+
 @app.get("/api/local/browse", dependencies=[Depends(require_admin)])
 async def local_browse(path: str = Query(default="/")):
     try:

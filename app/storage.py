@@ -312,6 +312,13 @@ class StorageClient:
         if paths:
             await self._request("POST", "/v1/directories", json={"paths": [normalize_target_path(path) for path in paths]})
 
+    async def rename_folder(self, path: str, new_name: str) -> dict[str, Any]:
+        return await self._request(
+            "POST", "/v1/folders/rename",
+            json={"path": normalize_target_path(path), "new_name": new_name},
+            required=("path", "name", "changed"),
+        )
+
     async def upload(self, rel_path: str, target_path: str, *, stage: bool = False, part_size_mb: int = 20, source_subdir: str = "/") -> str:
         payload = await self._request(
             "POST", "/v1/upload",

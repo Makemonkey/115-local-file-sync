@@ -212,6 +212,8 @@ func (s *service) handleV1(w http.ResponseWriter, r *http.Request) {
 		s.handleScan(w, r)
 	case r.URL.Path == "/v1/directories" && r.Method == http.MethodPost:
 		s.handleDirectories(w, r)
+	case r.URL.Path == "/v1/folders/rename" && r.Method == http.MethodPost:
+		s.handleRenameFolder(w, r)
 	case r.URL.Path == "/v1/upload" && r.Method == http.MethodPost:
 		s.handleUpload(w, r)
 	case strings.HasPrefix(r.URL.Path, "/v1/jobs/"):
@@ -474,6 +476,22 @@ func (s *service) handleDirectories(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"created": len(seen), "directories_created": created})
+}
+
+func (s *service) handleRenameFolder(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Path    string `json:"path"`
+		NewName string `json:"new_name"`
+	}
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	result, err := s.cloud.renameFolder(r.Context(), body.Path, body.NewName)
+	if err != nil {
+		writeUpstreamError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
 }
 
 func (s *service) handleUpload(w http.ResponseWriter, r *http.Request) {
