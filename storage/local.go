@@ -179,6 +179,10 @@ func cleanRelativePath(raw string) (string, error) {
 	return cleaned, nil
 }
 
+type scanDirectory struct {
+	RelPath string `json:"rel_path"`
+}
+
 type scanFile struct {
 	RelPath string `json:"rel_path"`
 	Size    int64  `json:"size"`
@@ -336,11 +340,12 @@ func localWatcherReady(root string) bool {
 	return localWatch.readyFor(root)
 }
 
-func scanSource(ctx context.Context, root string, excludeExtensions, excludeDirKeywords, includeExtensions []string, cache *cloudClient) ([]scanFile, map[string]any, bool) {
+func scanSource(ctx context.Context, root string, excludeExtensions, excludeDirKeywords, includeExtensions []string, cache *cloudClient) ([]scanFile, []scanDirectory, map[string]any, bool) {
 	filter := buildScanFilter(excludeExtensions, excludeDirKeywords, includeExtensions)
 	localWatch.ensureWatcher(root)
 	disk, _ := sourceDisk(root)
 	files := make([]scanFile, 0)
+	directories := make([]scanDirectory, 0)
 	truncated := false
 	_ = filepath.WalkDir(root, func(filePath string, entry os.DirEntry, walkErr error) error {
 		if ctx.Err() != nil {
@@ -371,6 +376,7 @@ func scanSource(ctx context.Context, root string, excludeExtensions, excludeDirK
 			if filter.dirExcluded(name) {
 				return filepath.SkipDir
 			}
+			directories = append(directories, scanDirectory{RelPath: relative})
 			return nil
 		}
 		if !filter.fileAllowed(name) {
@@ -391,8 +397,9 @@ func scanSource(ctx context.Context, root string, excludeExtensions, excludeDirK
 		return nil
 	})
 	sort.Slice(files, func(i, j int) bool { return files[i].RelPath < files[j].RelPath })
+	sort.Slice(directories, func(i, j int) bool { return directories[i].RelPath < directories[j].RelPath })
 	localWatch.setSnapshot(root, files)
-	return files, disk, truncated
+	return files, directories, disk, truncated
 }
 
 func collectSubtree(ctx context.Context, root, relDir string, filter scanFilter, cache *cloudClient) (map[string]scanFile, bool) {

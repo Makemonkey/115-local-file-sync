@@ -409,9 +409,10 @@ func (s *service) handleScan(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		files, disk, truncated := scanSource(r.Context(), root, body.ExcludeExtensions, body.ExcludeDirKeywords, body.IncludeExtensions, s.cloud)
+		files, directories, disk, truncated := scanSource(r.Context(), root, body.ExcludeExtensions, body.ExcludeDirKeywords, body.IncludeExtensions, s.cloud)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"files":         files,
+			"directories":   directories,
 			"deleted":       []string{},
 			"disk":          disk,
 			"full":          true,
@@ -421,9 +422,10 @@ func (s *service) handleScan(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	files, disk, truncated := scanSource(r.Context(), root, body.ExcludeExtensions, body.ExcludeDirKeywords, body.IncludeExtensions, s.cloud)
+	files, directories, disk, truncated := scanSource(r.Context(), root, body.ExcludeExtensions, body.ExcludeDirKeywords, body.IncludeExtensions, s.cloud)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"files":         files,
+		"directories":   directories,
 		"deleted":       []string{},
 		"disk":          disk,
 		"full":          true,

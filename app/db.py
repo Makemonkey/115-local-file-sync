@@ -75,7 +75,9 @@ class Database:
                     changed_files INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0,
                     cloud_count INTEGER NOT NULL DEFAULT 0, todo INTEGER NOT NULL DEFAULT 0,
                     skipped INTEGER NOT NULL DEFAULT 0, conflicts INTEGER NOT NULL DEFAULT 0,
-                    delete_cloud INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL DEFAULT ''
+                    delete_cloud INTEGER NOT NULL DEFAULT 0, message TEXT NOT NULL DEFAULT '',
+                    progress REAL NOT NULL DEFAULT 0, progress_done INTEGER NOT NULL DEFAULT 0,
+                    progress_total INTEGER NOT NULL DEFAULT 0, phase TEXT NOT NULL DEFAULT ''
                 );
                 CREATE TABLE IF NOT EXISTS compare_items (
                     id INTEGER PRIMARY KEY AUTOINCREMENT, rel_path TEXT NOT NULL,
@@ -84,6 +86,12 @@ class Database:
                     updated_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_compare_items_status ON compare_items(status, rel_path);
+                CREATE TABLE IF NOT EXISTS compare_directories (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, rel_path TEXT NOT NULL,
+                    status TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_compare_directories_status ON compare_directories(status, rel_path);
                 """
             )
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(jobs)")}
@@ -95,6 +103,15 @@ class Database:
                 conn.execute("ALTER TABLE jobs ADD COLUMN action TEXT NOT NULL DEFAULT ''")
             if "method" not in columns:
                 conn.execute("ALTER TABLE jobs ADD COLUMN method TEXT NOT NULL DEFAULT ''")
+            compare_columns = {row["name"] for row in conn.execute("PRAGMA table_info(compare_tasks)")}
+            if "progress" not in compare_columns:
+                conn.execute("ALTER TABLE compare_tasks ADD COLUMN progress REAL NOT NULL DEFAULT 0")
+            if "progress_done" not in compare_columns:
+                conn.execute("ALTER TABLE compare_tasks ADD COLUMN progress_done INTEGER NOT NULL DEFAULT 0")
+            if "progress_total" not in compare_columns:
+                conn.execute("ALTER TABLE compare_tasks ADD COLUMN progress_total INTEGER NOT NULL DEFAULT 0")
+            if "phase" not in compare_columns:
+                conn.execute("ALTER TABLE compare_tasks ADD COLUMN phase TEXT NOT NULL DEFAULT ''")
             conn.execute("UPDATE jobs SET target_path='/' WHERE target_path=''")
             row = conn.execute("SELECT value FROM meta WHERE key='config'").fetchone()
             if row:
@@ -232,12 +249,21 @@ class Database:
         allowed = {
             "status", "mode", "finished_at", "scanned", "changed_files", "deleted",
             "cloud_count", "todo", "skipped", "conflicts", "delete_cloud", "message",
+            "progress", "progress_done", "progress_total", "phase",
         }
         assignments = ",".join(f"{key}=?" for key in values if key in allowed)
         params = [values[key] for key in values if key in allowed]
         if assignments:
             with self.transaction() as conn:
                 conn.execute(f"UPDATE compare_tasks SET {assignments} WHERE id=?", [*params, task_id])
+
+    def update_compare_progress(
+        self, task_id: int, progress: float, phase: str = "", done: int = 0, total: int = 0,
+    ) -> None:
+        self.update_compare_task(
+            task_id, progress=max(0.0, min(100.0, float(progress))), phase=phase,
+            progress_done=int(done), progress_total=int(total),
+        )
 
     def last_compare_task(self) -> dict[str, Any] | None:
         with self._lock, self.connect() as conn:
@@ -270,6 +296,20 @@ class Database:
     def compare_result_counts(self) -> dict[str, int]:
         with self._lock, self.connect() as conn:
             rows = conn.execute("SELECT status,COUNT(*) AS count FROM compare_items GROUP BY status").fetchall()
+        return {row["status"]: int(row["count"]) for row in rows}
+
+    def compare_directory_items(self, limit: int = 20000) -> list[dict[str, Any]]:
+        with self._lock, self.connect() as conn:
+            rows = conn.execute(
+                "SELECT rel_path,status,detail,updated_at FROM compare_directories "
+                "ORDER BY CASE status WHEN 'local_only' THEN 0 ELSE 1 END,rel_path LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def compare_directory_counts(self) -> dict[str, int]:
+        with self._lock, self.connect() as conn:
+            rows = conn.execute("SELECT status,COUNT(*) AS count FROM compare_directories GROUP BY status").fetchall()
         return {row["status"]: int(row["count"]) for row in rows}
 
     def remove_compare_item(self, rel_path: str, target_path: str, target_cid: str) -> dict[str, int]:

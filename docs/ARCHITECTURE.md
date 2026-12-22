@@ -54,13 +54,15 @@ flowchart LR
     Diff --> Snapshot[读取 115 云端目录快照]
     Snapshot --> Plan[生成差异计划]
     Plan --> Item[(compare_items 比对结果)]
+    Plan --> Directory[(compare_directories 目录差异)]
     Plan --> Jobs[(jobs 同步任务队列)]
     Plan --> Task[(compare_tasks 比对任务)]
 ```
 
-- 全量比对：重新扫描本地并替换 `files`，再读取云端快照生成队列。
+- 全量比对：重新扫描本地并替换 `files`，再读取云端快照生成队列。storage 全量扫描会同时返回本地目录列表，用于目录级差异比对。
 - 增量比对：storage 通过 inotify 监听变化，App 应用新增/修改/删除；仅本地删除且不需要云端快照时直接处理并返回。
 - 比对结果会写入 `compare_items`，供 Web“比对结果列表”展示；同时生成/更新 `jobs` 中的待上传、冲突等任务。
+- 目录级差异写入 `compare_directories`：`local_only` 表示本地目录在云端不存在，`cloud_only` 表示云端目录在本地不存在；目录页签支持按状态筛选与关键字搜索。
 - 比对结果按云端相对路径分类：本地新增且云端缺失 → 待上传；本地与云端同路径 → 已存在，若大小/哈希不同则按覆盖策略标记冲突或待覆盖；仅云端存在 → 记为“云端多出”，默认不自动处理，开启删除策略时才会删除云端副本。
 - 跨目录重复识别：对本地目标路径在云端缺失的文件，先在同字节大小的云端候选中按“文件名完全相同”与“规范化文件名/扩展名相同”规则识别；剩余候选在启用大模型且 `ai.compare_match=true` 时分批调用 AI 判断，AI 失败或无法确认时回退为待上传。被识别的云端文件计入保护集合，不进入云端多出与删除列表。
 - AI 匹配通过 `app/ai_assistant.py` 的 `match_duplicates()` 复用 OpenAI 兼容 `/chat/completions` 接口，要求模型只返回 JSON 映射并严格校验编号范围；文件路径仅作为匹配数据发送。
@@ -130,8 +132,9 @@ flowchart LR
 | `meta` | 迁移标记、全量扫描时间等元数据 |
 | `files` | 本地扫描到的文件（相对路径、大小、mtime、sha1） |
 | `jobs` | 同步任务队列（pending/uploading/done/failed/conflict），按 `rel_path + target_cid` 唯一 |
-| `compare_tasks` | 目录比对任务记录（状态、方式、扫描/云端/待上传/冲突/云端多出数量、说明） |
+| `compare_tasks` | 目录比对任务记录（状态、方式、扫描/云端/待上传/冲突/云端多出数量、说明、阶段与进度） |
 | `compare_items` | 最近一次目录比对结果明细（本地路径、云端相对路径、大小、状态、说明） |
+| `compare_directories` | 最近一次目录级差异列表（相对路径、`local_only`/`cloud_only` 状态、说明） |
 | `runs` | 同步运行历史（开始/完成、处理数量、失败数、消息） |
 | `logs` | 运行日志 |
 | `counters` | 每日上传计数 |
@@ -150,7 +153,7 @@ flowchart LR
 | `GET /api/stats` | 总览：同步队列统计、最近运行、比对运行/排队状态、最近比对任务、磁盘等 |
 | `POST /api/compare/start` | 触发目录比对；同步进行中时返回 `queued: true` 并排队 |
 | `GET /api/compare/tasks` | 比对任务记录列表与当前运行/排队状态 |
-| `GET /api/compare/result` | 最近一次比对结果明细（支持 `limit`，默认最多 10000 条）与总数/计数 |
+| `GET /api/compare/result` | 最近一次比对结果明细（支持 `limit`，默认最多 10000 条）与文件计数，以及目录差异 `directories` / `directory_counts` / `directory_total` |
 | `POST /api/compare/item/sync` | 对单条待上传/失败任务立即执行一次上传；忽略上传间隔与时间窗，仍遵守冷却、预算与每日上限 |
 | `POST /api/compare/item/delete` | 仅从最近比对结果和待上传队列移除条目，不删除本地或云端文件 |
 | `POST /api/cloud/folder/rename` | 按云端路径重命名单个文件夹（调用 storage `/v1/folders/rename`，校验目录、名称与同名冲突，不上传或删除文件） |
@@ -204,9 +207,10 @@ storage 仅监听内部网络，所有 `/v1/*` 请求都要求 `X-Internal-Token
 - 单文件 `app/static/index.html`，包含内联 CSS 与原生 JavaScript，无前端构建步骤。
 - 左侧导航：工作台、任务队列、账号与风控、同步配置、系统维护。
 - 工作台：关键状态条、目录比对卡片、同步上传卡片、统计与最近运行。
-- 任务队列：`比对任务`（比对结果列表 + 比对任务记录，每行提供“立即同步”“删除”操作）与 `同步任务`（运行控制 + 队列列表）两个页签。
+- 任务队列：`比对任务`（比对结果列表 + 目录差异列表 + 比对任务记录，每行提供“立即同步”“删除”操作）与 `同步任务`（运行控制 + 队列列表）两个页签；比对任务与同步任务显示进度条与当前阶段。
 - 右侧可收起实时轨：目录比对/同步上传快捷操作、当前状态、比对任务队列、同步任务队列、运行日志。
-- 全系统悬浮 AI 助手：右下角悬浮按钮打开小窗，不占用独立页面。
+- 全系统悬浮 AI 助手：右下角悬浮按钮打开小窗，不占用独立页面；悬浮窗右下角可拖拽调整大小并记住尺寸，双击恢复默认。
+- 高分屏：宽屏（≥1500px）放宽内容区上限，长文件路径允许换行完整展示。
 - 轮询：实时轨展开时每 3 秒刷新 overview/jobs/logs/compare tasks，每 15 秒刷新 AI 状态；只在需要时请求较重数据。
 
 ## 8. 设计约束与后续方向

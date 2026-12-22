@@ -53,6 +53,7 @@ class SyncService:
         self.compare_queued = False
         self.compare_task_id: int | None = None
         self.compare_worker: asyncio.Task | None = None
+        self._compare_progress: dict[str, Any] | None = None
         self._next_upload_at = 0.0
 
     async def start(self) -> None:
@@ -403,6 +404,16 @@ class SyncService:
         force_full = manual or not incremental_enabled or self._last_full_scan_at <= 0 or (
             full_scan_hours > 0 and time.time() - self._last_full_scan_at >= full_scan_hours * 3600
         )
+        pre_task_id: int | None = None
+        if manual or force_full:
+            pre_task_id = self.db.create_compare_task("full" if force_full else "incremental")
+            self.compare_busy = True
+            self.compare_task_id = pre_task_id
+            self._compare_progress = {
+                "task_id": pre_task_id, "progress": 3.0, "progress_done": 0,
+                "progress_total": 0, "phase": "扫描本地文件",
+            }
+            self.db.update_compare_progress(pre_task_id, 3, "扫描本地文件")
         try:
             result = await self.storage.scan(
                 filters["exclude_extensions"],
@@ -416,12 +427,35 @@ class SyncService:
                 self.monitor.penalize(str(exc), classified=True)
             message = self.storage.sanitize(exc)
             self.db.log("ERROR", f"目录比对失败：{message}")
-            if manual:
-                task_id = self.db.create_compare_task("full" if force_full else "incremental")
-                self.db.update_compare_task(task_id, status="failed", finished_at=now(), message=message)
+            if pre_task_id is not None:
+                self.db.update_compare_task(
+                    pre_task_id, status="failed", finished_at=now(), phase="扫描失败", message=message,
+                )
+                self.compare_busy = False
+                self.compare_task_id = None
+                self._compare_progress = None
+            return {"changed": False, "plan_needed": False, "deferred": "", "error": message}
+        except Exception as exc:
+            message = self.storage.sanitize(exc)
+            self.db.log("ERROR", f"目录比对失败：{message}")
+            if pre_task_id is not None:
+                self.db.update_compare_task(
+                    pre_task_id, status="failed", finished_at=now(), phase="扫描失败", message=message,
+                )
+                self.compare_busy = False
+                self.compare_task_id = None
+                self._compare_progress = None
             return {"changed": False, "plan_needed": False, "deferred": "", "error": message}
         self._watcher_ready = bool(result.get("watcher_ready", False))
         is_full = bool(result.get("full", True))
+        scan_directories: set[str] = set()
+        if is_full and isinstance(result.get("directories"), list):
+            for item in result["directories"]:
+                raw = item.get("rel_path") if isinstance(item, dict) else item
+                rel = normalize_path(str(raw or ""))
+                if rel in {"", "."} or rel.startswith("/") or ".." in PurePosixPath(rel).parts:
+                    continue
+                scan_directories.add(rel)
         changed_files = self._normalize_scan_files(result.get("files"))
         raw_deleted = result.get("deleted") if isinstance(result.get("deleted"), list) else []
         deleted_paths = [normalize_path(str(item)) for item in raw_deleted if str(item).strip()] if not is_full else []
@@ -456,9 +490,14 @@ class SyncService:
             }
         mode = "full" if is_full else "incremental"
         mode_label = "全量扫描" if is_full else "增量扫描"
-        task_id = self.db.create_compare_task(mode)
+        task_id = pre_task_id or self.db.create_compare_task(mode)
         self.compare_busy = True
         self.compare_task_id = task_id
+        self._compare_progress = {
+            "task_id": task_id, "progress": 35.0, "progress_done": 0,
+            "progress_total": 0, "phase": "读取云端目录",
+        }
+        self.db.update_compare_progress(task_id, 35, "读取云端目录")
         if is_full:
             self.db.log("INFO", "开始全量目录比对：正在扫描本地文件并读取 115 云端目录，云端目录较多时可能需要几分钟")
         else:
@@ -489,7 +528,9 @@ class SyncService:
                 self.db.update_compare_task(
                     task_id, status="completed", finished_at=now(), scanned=scanned_count,
                     changed_files=0, deleted=len(deleted_present), message=message,
+                    progress=100, progress_done=1, progress_total=1, phase="已完成",
                 )
+                self._compare_progress = None
                 return compare_result
             try:
                 await self.monitor.wait_ready()
@@ -527,7 +568,42 @@ class SyncService:
                 if rel in {"", "."} or rel.startswith("/") or ".." in PurePosixPath(rel).parts:
                     continue
                 cloud_files[rel] = (int(item.get("size") or 0), str(item.get("sha1") or ""))
-            todo, skipped, conflicts, delete_paths, cloud_extra, duplicates = await self.plan(local, cloud_files, target_cid, target_path)
+            cloud_directories: set[str] = set()
+            for item in raw_directories:
+                if not isinstance(item, dict):
+                    continue
+                raw_path = str(item.get("path") or "").replace("\\", "/")
+                prefix = target_path.rstrip("/")
+                if prefix and (raw_path == prefix or raw_path.startswith(prefix + "/")):
+                    rel = raw_path[len(prefix):].lstrip("/")
+                elif target_path == "/":
+                    rel = raw_path.lstrip("/")
+                elif not raw_path.startswith("/") and raw_path.startswith(target_path.lstrip("/").rstrip("/") + "/"):
+                    rel = raw_path[len(target_path.lstrip("/").rstrip("/")) + 1:]
+                rel = normalize_path(rel)
+                if rel in {"", "."} or rel.startswith("/") or ".." in PurePosixPath(rel).parts:
+                    continue
+                cloud_directories.add(rel)
+            local_directories = set(scan_directories)
+            for item in local:
+                for parent in PurePosixPath(item["rel_path"]).parents:
+                    parent_rel = parent.as_posix()
+                    if parent_rel != ".":
+                        local_directories.add(parent_rel)
+            self._compare_progress = {
+                "task_id": task_id, "progress": 65.0, "progress_done": 0,
+                "progress_total": len(local), "phase": "分析文件与目录差异",
+            }
+            self.db.update_compare_progress(task_id, 65, "分析文件与目录差异")
+            todo, skipped, conflicts, delete_paths, cloud_extra, duplicates = await self.plan(
+                local, cloud_files, target_cid, target_path, task_id=task_id,
+                local_directories=local_directories, cloud_directories=cloud_directories,
+            )
+            self._compare_progress = {
+                "task_id": task_id, "progress": 95.0, "progress_done": len(local),
+                "progress_total": len(local), "phase": "整理比对结果",
+            }
+            self.db.update_compare_progress(task_id, 95, "整理比对结果", len(local), len(local))
             deleted_cloud = 0
             if config["policies"]["remote_delete"] and delete_paths and not config["advanced"]["dry_run"]:
                 deleted_cloud = await self.storage.delete_paths(delete_paths)
@@ -554,8 +630,9 @@ class SyncService:
                 changed_files=(len(local) if is_full else len(changed_files)),
                 deleted=len(deleted_present), cloud_count=len(cloud_files), todo=todo,
                 skipped=skipped, conflicts=conflicts, delete_cloud=cloud_extra,
-                message=message,
+                message=message, progress=100, progress_done=1, progress_total=1, phase="已完成",
             )
+            self._compare_progress = None
             compare_result.update({
                 "changed": True,
                 "plan_needed": True,
@@ -594,6 +671,7 @@ class SyncService:
         finally:
             self.compare_busy = False
             self.compare_task_id = None
+            self._compare_progress = None
 
     async def _match_cloud_duplicates(
         self,
@@ -694,7 +772,11 @@ class SyncService:
             self.db.log("INFO", summary)
         return matches, stats
 
-    async def plan(self, local: list[dict[str, Any]], cloud_files: dict[str, tuple[int, str]], target_cid: str, target_path: str) -> tuple[int, int, int, list[str], int, int]:
+    async def plan(
+        self, local: list[dict[str, Any]], cloud_files: dict[str, tuple[int, str]],
+        target_cid: str, target_path: str, *, task_id: int | None = None,
+        local_directories: set[str] | None = None, cloud_directories: set[str] | None = None,
+    ) -> tuple[int, int, int, list[str], int, int]:
         config = self.db.get_config()
         preserve = config["storage"]["preserve_tree"]
         overwrite_policy = config["policies"]["overwrite_policy"]
@@ -704,6 +786,21 @@ class SyncService:
         target_owner: dict[str, str] = {}
         selected_rels = {item["rel_path"] for item in selected}
         timestamp = now()
+        local_directories = set(local_directories or ())
+        if not local_directories:
+            for item in local:
+                for parent in PurePosixPath(item["rel_path"]).parents:
+                    parent_rel = parent.as_posix()
+                    if parent_rel != ".":
+                        local_directories.add(parent_rel)
+        cloud_directories = set(cloud_directories or ())
+        directory_rows = [
+            (rel, "local_only", "本地目录，云端不存在", timestamp)
+            for rel in sorted(local_directories - cloud_directories)
+        ] + [
+            (rel, "cloud_only", "云端目录，本地不存在", timestamp)
+            for rel in sorted(cloud_directories - local_directories)
+        ]
         target_counts: dict[str, int] = {}
         for item in selected:
             target_rel = item["rel_path"] if preserve else PurePosixPath(item["rel_path"]).name
@@ -725,6 +822,11 @@ class SyncService:
         matched_cloud = {cloud_rel for cloud_rel, _detail in matches.values()}
         with self.db.transaction() as conn:
             conn.execute("DELETE FROM compare_items")
+            conn.execute("DELETE FROM compare_directories")
+            conn.executemany(
+                "INSERT INTO compare_directories(rel_path,status,detail,updated_at) VALUES(?,?,?,?)",
+                directory_rows,
+            )
             stale_rows = conn.execute(
                 "SELECT id, rel_path FROM jobs WHERE target_cid=? AND target_path=? AND state IN ('pending','conflict')",
                 (target_cid, target_path),
@@ -739,8 +841,17 @@ class SyncService:
                     (local_rel, target_rel, int(size), status, detail, timestamp),
                 )
 
-            for item in selected:
+            progress_stride = max(1, len(selected) // 100)
+            for index, item in enumerate(selected, 1):
                 self._check_control()
+                if task_id is not None:
+                    progress = 65.0 + 30.0 * index / max(1, len(selected))
+                    self._compare_progress = {
+                        "task_id": task_id, "progress": progress, "progress_done": index,
+                        "progress_total": len(selected), "phase": "分析文件与目录差异",
+                    }
+                    if index % progress_stride == 0:
+                        await asyncio.sleep(0)
                 rel = item["rel_path"]
                 target_rel = rel if preserve else PurePosixPath(rel).name
                 done = conn.execute(
@@ -1039,6 +1150,8 @@ class SyncService:
                     if not success:
                         failed += 1
                         await self._set_job(job["id"], state="failed", progress=0, last_error="超过最大重试次数", updated_at=now())
+                if run_id is not None:
+                    self.db.update_run(run_id, done=done, failed=failed)
                 if only_rel:
                     self._next_upload_at = 0.0
                 else:
@@ -1099,6 +1212,8 @@ class SyncService:
         last_compare = self.db.last_compare_task()
         if last_compare:
             last_compare["message"] = re.sub(r"(?:[A-Za-z]:[\\/]|/)[^\s，。；：、\"'<>]+", "[路径]", str(last_compare.get("message") or ""))
+        if self._compare_progress and last_compare and self._compare_progress.get("task_id") == last_compare.get("id"):
+            last_compare.update(self._compare_progress)
         return {
             "running": self.busy, "paused": self.paused, "run_id": self.run_id,
             "total_files": self.db.total_files(),

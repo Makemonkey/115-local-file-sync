@@ -417,12 +417,17 @@ async def compare_result(limit: int = Query(default=10000, ge=1, le=20000)):
     target_path = normalize_target_path(config["storage"]["target_path"])
     target_cid = str(config["storage"].get("target_cid") or "0")
     counts = db.compare_result_counts()
+    directories = db.compare_directory_items(limit)
+    directory_counts = db.compare_directory_counts()
     return {
         "task": db.last_compare_task(),
         "items": db.compare_result_items(target_path, target_cid, limit),
         "counts": counts,
         "total": sum(counts.values()),
         "target_path": target_path,
+        "directories": directories,
+        "directory_counts": directory_counts,
+        "directory_total": sum(directory_counts.values()),
     }
 
 

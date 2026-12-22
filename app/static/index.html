@@ -88,16 +88,16 @@ body.rail-collapsed .rail-fab{display:inline-flex}
 .ai-fab{position:fixed;right:20px;bottom:20px;z-index:96;display:inline-flex;align-items:center;gap:8px;border:1px solid #43e0c255;border-radius:999px;background:linear-gradient(145deg,#123140f2,#0d1b2bf2);color:var(--accent);padding:11px 16px;font-size:12.5px;font-weight:650;box-shadow:0 12px 32px #0007,0 0 0 4px #43e0c20d;backdrop-filter:blur(14px);transition:.18s}
 .ai-fab:hover{transform:translateY(-2px);border-color:var(--accent);box-shadow:0 16px 38px #0008,0 0 0 5px #43e0c218}
 .ai-fab .icon{width:17px;height:17px}
-.ai-dock{position:fixed;right:20px;bottom:82px;z-index:97;width:min(400px,calc(100vw - 32px));max-height:min(640px,calc(100vh - 110px));display:flex;flex-direction:column;background:#0d1726fa;border:1px solid #2f4560;border-radius:16px;box-shadow:0 24px 70px #000a;backdrop-filter:blur(18px);overflow:hidden;animation:ai-in .2s ease}
+.ai-dock{position:fixed;right:20px;bottom:82px;z-index:97;width:var(--ai-dock-width,min(400px,calc(100vw - 32px)));height:var(--ai-dock-height,min(560px,calc(100vh - 110px)));min-width:min(320px,calc(100vw - 24px));min-height:min(360px,calc(100vh - 110px));max-width:calc(100vw - 24px);max-height:calc(100vh - 110px);display:flex;flex-direction:column;background:#0d1726fa;border:1px solid #2f4560;border-radius:16px;box-shadow:0 24px 70px #000a;backdrop-filter:blur(18px);overflow:hidden;animation:ai-in .2s ease}
 @keyframes ai-in{from{opacity:0;transform:translateY(10px) scale(.98)}to{opacity:1;transform:none}}
 .ai-dock-head{display:flex;align-items:center;gap:9px;padding:13px 14px;border-bottom:1px solid var(--line-soft);background:#101d2f}
 .ai-dock-title{display:flex;align-items:center;gap:8px;min-width:0;flex:1}
 .ai-dock-title strong{font-size:13px}
 .ai-dock-title .icon{width:17px;height:17px}
 .ai-dock-head .modal-close{margin-left:0}
-.ai-dock-body{padding:12px 13px 13px;display:flex;flex-direction:column;min-height:0;overflow:auto}
+.ai-dock-body{padding:12px 13px 22px;display:flex;flex-direction:column;min-height:0;overflow:hidden}
 .ai-dock .ai-quick{margin-bottom:10px;gap:6px}
-.ai-dock .ai-messages{min-height:220px;max-height:min(360px,45vh);padding:2px;gap:9px}
+.ai-dock .ai-messages{flex:1;min-height:120px;max-height:none;padding:2px;gap:9px;overflow:auto}
 .ai-dock .ai-message{padding:9px 11px;font-size:12.5px;line-height:1.65;border-radius:11px}
 .ai-dock .ai-message strong{font-size:10px;margin-bottom:3px}
 .ai-dock .ai-compose{margin-top:10px;padding-top:10px}
@@ -119,6 +119,9 @@ body.rail-collapsed .rail-fab{display:inline-flex}
 .config-nav-group:first-child{padding-top:2px}
 .compare-panel .metric-grid{margin:14px 0}
 .compare-table-wrap{max-height:560px;overflow:auto}
+.task-progress{margin:0 0 16px;padding:12px 14px;border:1px solid var(--line-soft);border-radius:11px;background:#0b1320aa}.task-progress .progress-track{height:6px;margin:0 0 7px}.task-progress .progress-meta{font-size:11px}.ai-dock-resize{position:absolute;right:2px;bottom:2px;width:18px;height:18px;padding:0;border:0;border-radius:5px;background:linear-gradient(135deg,transparent 0 42%,#5f7390 42% 52%,transparent 52% 62%,#5f7390 62% 72%,transparent 72%);cursor:nwse-resize;opacity:.7;touch-action:none}.ai-dock-resize:hover,.ai-dock-resize:focus-visible{opacity:1;background-color:#43e0c214;outline:none}.path-text{white-space:normal;overflow-wrap:anywhere;line-height:1.5}.directory-result-panel{margin-top:20px}.directory-result-panel .path-cell{max-width:760px}
+@media(min-width:1500px){.content{max-width:none}.path-cell{max-width:760px}}
+@media(min-width:1240px) and (max-width:1499px){.path-cell{max-width:560px}}
 </style>
 </head>
 <body>
@@ -216,6 +219,10 @@ body.rail-collapsed .rail-fab{display:inline-flex}
               <div class="metric-card"><div class="metric-label">冲突</div><div class="metric-value" id="compareConflicts">—</div><div class="field-help">同名但内容不同且策略为跳过</div></div>
             </div>
             <div class="notice" id="compareNotice"><svg class="icon"><use href="#i-info"/></svg><div>同步任务进行中时点击“立即比对”会自动等待同步完成；同步队列空闲时可直接比对，比对完成后直接更新同步文件列表，不会自动开始上传。</div></div>
+            <div class="task-progress" id="compareProgressWrap" hidden>
+              <div class="progress-track" role="progressbar" aria-label="比对进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="compareProgressTrack"><div class="progress-bar" id="compareProgressBar"></div></div>
+              <div class="progress-meta"><span id="compareProgressText">准备比对…</span><span id="compareProgressPercent">0%</span></div>
+            </div>
           </div>
         </div>
         <div class="dashboard-grid">
@@ -266,6 +273,10 @@ body.rail-collapsed .rail-fab{display:inline-flex}
             <div class="panel-head"><span class="panel-title">比对任务</span><span class="badge" id="compareJobsBadge">空闲</span><span class="panel-sub">只更新同步文件列表，不会上传文件</span><span class="spacer"></span><button class="btn primary small" type="button" data-compare-start><svg class="icon"><use href="#i-refresh"/></svg>立即比对</button></div>
             <div class="panel-body">
               <div class="run-desc" id="jobsCompareDescription">同步任务进行中时点击“立即比对”会自动排队等待；比对完成后直接更新同步文件列表。</div>
+              <div class="task-progress" id="jobsCompareProgressWrap" hidden>
+                <div class="progress-track" role="progressbar" aria-label="比对进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="jobsCompareProgressTrack"><div class="progress-bar" id="jobsCompareProgressBar"></div></div>
+                <div class="progress-meta"><span id="jobsCompareProgressText">准备比对…</span><span id="jobsCompareProgressPercent">0%</span></div>
+              </div>
               <div class="metric-grid" aria-label="最近一次比对结果">
                 <div class="metric-card"><div class="metric-label">最近比对</div><div class="metric-value" id="jobsCompareLastTime">—</div><div class="field-help" id="jobsCompareLastMode">尚未比对</div></div>
                 <div class="metric-card"><div class="metric-label">本地文件</div><div class="metric-value" id="jobsCompareScanned">—</div><div class="field-help">符合过滤规则的本地文件</div></div>
@@ -283,6 +294,12 @@ body.rail-collapsed .rail-fab{display:inline-flex}
             <div class="table-wrap compare-table-wrap"><table><thead><tr><th scope="col">文件路径</th><th scope="col">状态</th><th scope="col">大小</th><th scope="col">说明</th><th scope="col">更新时间</th><th scope="col">操作</th></tr></thead><tbody id="compareBody"></tbody></table></div>
             <div class="table-foot"><span id="compareCount" role="status">正在加载比对结果…</span><span class="right" id="compareResultSummary"></span></div>
           </div>
+          <div class="panel section-gap directory-result-panel">
+            <div class="panel-head"><span class="panel-title">目录差异结果</span><span class="panel-sub" id="directoryResultMeta">本地独有目录与云端独有目录</span></div>
+            <div class="toolbar"><label for="directoryStatusFilter">状态筛选</label><select id="directoryStatusFilter"><option value="all">全部状态</option><option value="local_only">本地独有</option><option value="cloud_only">云端独有</option></select><div class="search"><svg class="icon"><use href="#i-search"/></svg><input class="input" id="directorySearch" placeholder="搜索目录路径或说明" aria-label="搜索目录差异"></div></div>
+            <div class="table-wrap compare-table-wrap"><table><thead><tr><th scope="col">目录路径</th><th scope="col">状态</th><th scope="col">说明</th><th scope="col">更新时间</th></tr></thead><tbody id="directoryBody"></tbody></table></div>
+            <div class="table-foot"><span id="directoryCount" role="status">正在加载目录差异…</span></div>
+          </div>
           <div class="panel section-gap">
             <div class="panel-head"><span class="panel-title">比对任务记录</span><span class="panel-sub">最近的目录比对任务</span><span class="spacer"></span><button class="btn ghost small" type="button" id="refreshCompareBtn"><svg class="icon"><use href="#i-refresh"/></svg>刷新比对</button></div>
             <div class="table-wrap"><table><thead><tr><th scope="col">编号</th><th scope="col">状态</th><th scope="col">方式</th><th scope="col">开始时间</th><th scope="col">完成时间</th><th scope="col">本地</th><th scope="col">云端</th><th scope="col">待上传</th><th scope="col">冲突</th><th scope="col">云端多出</th><th scope="col">说明</th></tr></thead><tbody id="compareTasksBody"></tbody></table></div>
@@ -292,6 +309,10 @@ body.rail-collapsed .rail-fab{display:inline-flex}
         <div id="jobs-sync" role="tabpanel" aria-labelledby="tab-jobs-sync" data-jobs-panel="sync" hidden>
           <div class="panel section-gap flush"><div class="panel-head"><span class="panel-title">同步运行控制</span><span class="badge" id="jobsRunBadge">读取中</span><span class="panel-sub">只消费已比对生成的待上传队列</span><span class="spacer"></span><button class="btn primary small" type="button" data-sync="start"><svg class="icon"><use href="#i-play"/></svg>开始同步</button><button class="btn small" type="button" data-sync="pause" id="jobsPauseBtn"><svg class="icon"><use href="#i-pause"/></svg>暂停</button><button class="btn small" type="button" data-sync="resume" id="jobsResumeBtn"><svg class="icon"><use href="#i-play"/></svg>继续</button><button class="btn danger small" type="button" data-sync="stop" id="jobsStopBtn"><svg class="icon"><use href="#i-stop"/></svg>停止</button></div></div>
           <div class="jobs-summary" id="jobsSummary" aria-label="队列摘要"></div>
+          <div class="task-progress" id="syncProgressWrap" hidden>
+            <div class="progress-track" role="progressbar" aria-label="同步进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="syncProgressTrack"><div class="progress-bar" id="syncProgressBar"></div></div>
+            <div class="progress-meta"><span id="syncProgressText">等待同步任务…</span><span id="syncProgressPercent">0%</span></div>
+          </div>
           <div class="panel">
             <div class="panel-head"><span class="panel-title">同步任务列表</span><span class="panel-sub">待上传、上传中、已完成、失败或冲突的文件</span></div>
             <div class="toolbar"><label for="jobStateFilter">状态筛选</label><select id="jobStateFilter"><option value="all">全部状态</option><option value="pending">等待中</option><option value="uploading">上传中</option><option value="done">已完成</option><option value="failed">失败</option><option value="conflict">冲突</option></select><button class="btn small" id="retryJobsBtn" type="button"><svg class="icon"><use href="#i-refresh"/></svg>重试失败 / 冲突</button><div class="search"><svg class="icon"><use href="#i-search"/></svg><input class="input" id="jobSearch" placeholder="搜索文件路径或 CID" aria-label="搜索任务"></div></div>
@@ -459,6 +480,7 @@ body.rail-collapsed .rail-fab{display:inline-flex}
     <div class="ai-messages" id="aiMessages" role="log" aria-label="AI 对话" aria-live="polite"><div class="empty"><p>可以问：今天为什么没上传？有哪些冲突？当前速度合理吗？</p></div></div>
     <form id="aiForm" class="ai-compose"><textarea class="input" id="aiInput" rows="2" maxlength="4000" placeholder="输入你的问题，例如：今天为什么没上传？" aria-label="向 AI 助手提问" required></textarea><div class="ai-compose-actions"><span class="dim" id="aiModeHint">未配置大模型时使用本地规则分析</span><button class="btn primary small" type="submit" id="aiSendBtn"><svg class="icon"><use href="#i-terminal"/></svg>发送</button></div></form>
   </div>
+  <button class="ai-dock-resize" id="aiDockResize" type="button" aria-label="拖动调整 AI 助手大小" title="拖动调整大小，双击恢复默认"></button>
 </section>
 
 <dialog class="modal" id="directoryModal" aria-labelledby="directoryTitle">
@@ -877,6 +899,40 @@ body.rail-collapsed .rail-fab{display:inline-flex}
     if (failure && !healthy) showToast(errorMessage(failure), 'error');
     state.overviewInFlight = false;
   }
+  function syncProgressInfo(stats) {
+    const data = safeObject(stats); const run = safeObject(data.last_run);
+    if (data.running && run.status === 'running' && numberOr(run.todo) > 0) {
+      const total = numberOr(run.todo); const done = numberOr(run.done); const failed = numberOr(run.failed);
+      const processed = done + failed;
+      return { percent: Math.min(100, processed / total * 100), text: `本轮 ${processed} / ${total} 个文件 · 成功 ${done} · 失败 ${failed}` };
+    }
+    const total = numberOr(data.total_files); const uploaded = numberOr(data.done);
+    return { percent: total > 0 ? Math.min(100, uploaded / total * 100) : 0, text: `${uploaded} / ${total} 个文件` };
+  }
+  function renderSyncTaskProgress(stats) {
+    const data = safeObject(stats); const info = syncProgressInfo(data);
+    $('#syncProgressWrap').hidden = !data.running;
+    $('#syncProgressBar').style.width = info.percent + '%';
+    $('#syncProgressTrack').setAttribute('aria-valuenow', String(Math.round(info.percent)));
+    $('#syncProgressText').textContent = info.text;
+    $('#syncProgressPercent').textContent = Math.round(info.percent) + '%';
+  }
+  function renderCompareProgress(task, running, queued) {
+    const active = Boolean(running || queued); const data = safeObject(task);
+    const runningNow = Boolean(running) && !queued;
+    const percent = runningNow ? Math.min(100, Math.max(0, numberOr(data.progress))) : 0;
+    const done = runningNow ? numberOr(data.progress_done) : 0; const total = runningNow ? numberOr(data.progress_total) : 0;
+    const phase = queued ? '等待同步任务完成' : textOr(data.phase || data.message, '正在比对');
+    const text = active ? phase + (total > 0 ? ` · ${done} / ${total}` : '') : '';
+    [['compareProgressWrap', 'compareProgress'], ['jobsCompareProgressWrap', 'jobsCompareProgress']].forEach(([wrapId, prefix]) => {
+      const wrap = $('#' + wrapId); if (!wrap) return;
+      wrap.hidden = !active;
+      $('#' + prefix + 'Bar').style.width = percent + '%';
+      $('#' + prefix + 'Track').setAttribute('aria-valuenow', String(Math.round(percent)));
+      $('#' + prefix + 'Text').textContent = text;
+      $('#' + prefix + 'Percent').textContent = Math.round(percent) + '%';
+    });
+  }
   function renderOverview(stats) {
     const sync = safeObject(stats.sync); const lastRun = safeObject(stats.last_run);
     const running = Boolean(stats.running ?? sync.running);
@@ -886,17 +942,16 @@ body.rail-collapsed .rail-fab{display:inline-flex}
     const currentPath = textOr(sync.current_rel_path || lastRun.current_rel_path || lastRun.rel_path, '');
     const current = numberOr(currentPath ? 1 : 0);
     const uploaded = numberOr(stats.done, current);
-    const total = Math.max(uploaded, numberOr(stats.total_files, numberOr(stats.scanned, current)));
-    const percent = total > 0 ? Math.min(100, uploaded / total * 100) : (running ? 0 : 100);
     const title = paused ? '同步已暂停' : running ? '正在同步本地文件' : uploaded > 0 ? '同步完成' : '等待开始同步';
     $('#runTitle').textContent = title;
     $('#runDot').className = 'status-dot ' + (running && !paused ? 'good' : paused ? 'warn' : uploaded > 0 ? 'good' : '');
     $('#runDescription').textContent = paused ? (textOr(sync.pause_reason, '可随时继续同步任务')) : running ? (currentPath || '正在扫描本地目录并同步到 115 云端…') : uploaded > 0 ? '本次同步已完成。再次开始可检查新增文件。' : '本地目录未发生变化时，可点击开始执行一次手动同步。';
-    const pct = Math.round(percent);
+    const progress = syncProgressInfo(stats); const pct = Math.round(progress.percent);
     $('#overallProgress').style.width = pct + '%';
     $('#overallProgressTrack').setAttribute('aria-valuenow', String(pct));
-    $('#progressText').textContent = uploaded + ' / ' + total + ' 个文件';
+    $('#progressText').textContent = progress.text;
     $('#progressPercent').textContent = pct + '%';
+    renderSyncTaskProgress(stats);
     $('#metricRunId').textContent = textOr(sync.run_id ?? stats.run_id, '尚未开始');
     $('#metricToday').textContent = numberOr(stats.uploaded_today, uploaded) + ' 个文件';
     $('#stripRunState').textContent = paused ? '已暂停' : running ? '正在同步' : '空闲';
@@ -941,6 +996,7 @@ body.rail-collapsed .rail-fab{display:inline-flex}
     const running = Boolean(compare.running ?? stats.compare_running);
     const queued = Boolean(compare.queued ?? stats.compare_queued);
     const info = compareOverviewInfo(compare.last, running, queued);
+    renderCompareProgress(compare.last, running, queued);
     const badge = $('#compareRunBadge'); if (badge) { badge.textContent = info.badgeText; badge.className = 'badge ' + info.tone; }
     const desc = $('#compareDescription'); if (desc) desc.textContent = info.active || info.message;
     const lastTime = $('#compareLastTime'); if (lastTime) lastTime.textContent = info.lastTime;
@@ -957,6 +1013,7 @@ body.rail-collapsed .rail-fab{display:inline-flex}
   }
   function renderCompareJobsSummary(task, running, queued) {
     const info = compareOverviewInfo(task, running, queued);
+    renderCompareProgress(task, running, queued);
     const badge = $('#compareJobsBadge'); if (badge) { badge.textContent = info.badgeText; badge.className = 'badge ' + info.tone; }
     const desc = $('#jobsCompareDescription'); if (desc) desc.textContent = info.active || info.message;
     const lastTime = $('#jobsCompareLastTime'); if (lastTime) lastTime.textContent = info.lastTime;
@@ -1221,8 +1278,13 @@ body.rail-collapsed .rail-fab{display:inline-flex}
     state.compareResultInFlight = true;
     try {
       const data = safeObject(await get('/api/compare/result?limit=10000'));
-      state.compareResult = { task: safeObject(data.task), items: arrayValue(data.items), counts: safeObject(data.counts), total: numberOr(data.total, arrayValue(data.items).length) };
+      state.compareResult = {
+        task: safeObject(data.task), items: arrayValue(data.items), counts: safeObject(data.counts),
+        total: numberOr(data.total, arrayValue(data.items).length), directories: arrayValue(data.directories),
+        directory_counts: safeObject(data.directory_counts), directory_total: numberOr(data.directory_total, arrayValue(data.directories).length),
+      };
       renderCompareResult();
+      renderCompareDirectories();
       renderCompareJobsSummary(state.compareResult.task, state.compareRunning, state.compareQueued);
     } catch (error) {
       if (!isAuthExpired(error)) { const count = $('#compareCount'); if (count) count.textContent = '比对结果读取失败：' + errorMessage(error); }
@@ -1323,6 +1385,36 @@ body.rail-collapsed .rail-fab{display:inline-flex}
     }
     renderCompareJobsSummary(task, state.compareRunning, state.compareQueued);
   }
+  function renderCompareDirectories() {
+    const result = safeObject(state.compareResult); const task = safeObject(result.task);
+    const items = arrayValue(result.directories);
+    const filterNode = $('#directoryStatusFilter'); const searchNode = $('#directorySearch');
+    const filter = filterNode ? filterNode.value : 'all'; const query = searchNode ? searchNode.value.trim().toLowerCase() : '';
+    const filtered = items.filter(item => {
+      const path = String(item.rel_path || '') + ' ' + String(item.detail || '');
+      return (filter === 'all' || String(item.status || '') === filter) && (!query || path.toLowerCase().includes(query));
+    });
+    if (!filtered.length) {
+      const empty = element('tr'); const cell = element('td', 'empty'); cell.colSpan = 4;
+      cell.append(icon('folder'), element('p', '', items.length ? '没有符合筛选条件的目录差异' : '暂无比对结果，请点击“立即比对”生成目录差异'));
+      empty.append(cell); $('#directoryBody').replaceChildren(empty);
+    } else {
+      const rows = filtered.slice(0, 10000).map(item => {
+        const row = element('tr'); const relPath = String(item.rel_path || '—');
+        const pathCell = element('td', 'path-cell'); const pathText = element('span', 'path-text', relPath); pathText.title = relPath; pathCell.append(pathText);
+        const localOnly = item.status === 'local_only';
+        const label = localOnly ? '本地独有' : item.status === 'cloud_only' ? '云端独有' : textOr(item.status, '未知');
+        const stateCell = element('td', 'state-cell'); stateCell.append(element('span', 'badge ' + (localOnly ? 'warn' : 'info'), label));
+        row.append(pathCell, stateCell, element('td', '', textOr(item.detail, '—')), element('td', 'num', formatTime(item.updated_at || item.compared_at)));
+        return row;
+      });
+      $('#directoryBody').replaceChildren(...rows);
+    }
+    const total = numberOr(result.directory_total, items.length); const count = $('#directoryCount');
+    if (count) count.textContent = filter === 'all' && !query ? '共 ' + total + ' 条目录差异' + (items.length < total ? '（仅加载前 ' + items.length + ' 条）' : '') : '筛选出 ' + filtered.length + ' 条（全部 ' + total + ' 条）';
+    const meta = $('#directoryResultMeta');
+    if (meta) meta.textContent = task.id ? '任务 #' + task.id + ' · 本地独有 ' + numberOr(result.directory_counts?.local_only) + ' · 云端独有 ' + numberOr(result.directory_counts?.cloud_only) : '本地独有目录与云端独有目录';
+  }
   function renderCompareTasks() {
     const tasks = arrayValue(state.compareTasks);
     const body = $('#compareTasksBody'); if (!body) return;
@@ -1392,7 +1484,7 @@ body.rail-collapsed .rail-fab{display:inline-flex}
         const stateName = String(job.state || ''); const stateCell = element('td', 'state-cell'); stateCell.append(element('span', 'badge ' + jobTone(stateName), jobLabel(stateName)));
         if (job.method) stateCell.append(element('div', 'dim tiny', '方式：' + String(job.method)));
         const size = numberOr(job.size, 0); const uploaded = numberOr(job.uploaded_bytes || job.bytes_uploaded, 0);
-        const progress = job.percent !== undefined ? numberOr(job.percent, 0) : size > 0 ? Math.min(100, uploaded / size * 100) : stateName === 'done' ? 100 : 0;
+        const progress = job.progress !== undefined ? numberOr(job.progress, 0) : job.percent !== undefined ? numberOr(job.percent, 0) : size > 0 ? Math.min(100, uploaded / size * 100) : stateName === 'done' ? 100 : 0;
         const progressCell = element('td', 'num');
         const track = element('div', 'progress-track'); track.style.margin = '5px 0 0';
         const bar = element('div', 'progress-bar'); bar.style.width = progress + '%'; track.append(bar);
@@ -1408,6 +1500,7 @@ body.rail-collapsed .rail-fab{display:inline-flex}
     $('#jobsSummary').replaceChildren(...Object.entries(counts).map(([key, count]) => {
       const badge = element('span', 'badge ' + jobTone(key), jobLabel(key) + ' ' + count); return badge;
     }));
+    renderSyncTaskProgress(state.stats);
     renderRailQueue();
   }
   function renderRailQueue() {
@@ -1472,6 +1565,8 @@ body.rail-collapsed .rail-fab{display:inline-flex}
   $('#jobSearch').addEventListener('input', renderJobs);
   $('#compareStatusFilter').addEventListener('change', renderCompareResult);
   $('#compareSearch').addEventListener('input', renderCompareResult);
+  $('#directoryStatusFilter').addEventListener('change', renderCompareDirectories);
+  $('#directorySearch').addEventListener('input', renderCompareDirectories);
   $('#refreshCompareBtn').addEventListener('click', () => runBusy($('#refreshCompareBtn'), async () => { await Promise.allSettled([loadCompareTasks(), loadCompareResult(), loadOverview()]); showToast('比对结果已刷新'); }, '刷新中…'));
   $$('[data-compare-start]').forEach(button => button.addEventListener('click', () => runBusy(button, async () => {
     const data = safeObject(await post('/api/compare/start', {}));
@@ -2167,6 +2262,62 @@ body.rail-collapsed .rail-fab{display:inline-flex}
     $('#aiFab').setAttribute('aria-expanded', String(open));
     if (open) { loadAiStatus(); renderAiStatus(); setTimeout(() => $('#aiInput').focus(), 30); }
   }
+  const AI_DOCK_SIZE_KEY = 'sync115-ai-dock-size';
+  function aiDockBounds() {
+    const railOpen = !document.body.classList.contains('rail-collapsed') && window.innerWidth >= 1240;
+    const rightSpace = railOpen ? 380 : 32;
+    return {
+      minWidth: Math.min(320, window.innerWidth - 24),
+      minHeight: Math.min(360, window.innerHeight - 110),
+      maxWidth: Math.max(280, window.innerWidth - rightSpace),
+      maxHeight: Math.max(300, window.innerHeight - 110)
+    };
+  }
+  function applyAiDockSize(size, persist = false) {
+    const dock = $('#aiDock'); const bounds = aiDockBounds();
+    const width = Math.min(bounds.maxWidth, Math.max(bounds.minWidth, numberOr(size?.width, Math.min(400, window.innerWidth - 32))));
+    const height = Math.min(bounds.maxHeight, Math.max(bounds.minHeight, numberOr(size?.height, Math.min(560, window.innerHeight - 110))));
+    dock.style.setProperty('--ai-dock-width', width + 'px');
+    dock.style.setProperty('--ai-dock-height', height + 'px');
+    if (persist) { try { localStorage.setItem(AI_DOCK_SIZE_KEY, JSON.stringify({ width, height })); } catch { /* 忽略存储异常 */ } }
+  }
+  function loadAiDockSize() {
+    try { applyAiDockSize(JSON.parse(localStorage.getItem(AI_DOCK_SIZE_KEY) || 'null')); }
+    catch { applyAiDockSize(null); }
+  }
+  let aiDockResizeStart = null;
+  $('#aiDockResize').addEventListener('pointerdown', event => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    const rect = $('#aiDock').getBoundingClientRect();
+    aiDockResizeStart = { x: event.clientX, y: event.clientY, width: rect.width, height: rect.height, pointerId: event.pointerId };
+    $('#aiDockResize').setPointerCapture(event.pointerId);
+  });
+  $('#aiDockResize').addEventListener('pointermove', event => {
+    if (!aiDockResizeStart || event.pointerId !== aiDockResizeStart.pointerId) return;
+    const bounds = aiDockBounds();
+    const width = Math.min(bounds.maxWidth, Math.max(bounds.minWidth, aiDockResizeStart.width + aiDockResizeStart.x - event.clientX));
+    const height = Math.min(bounds.maxHeight, Math.max(bounds.minHeight, aiDockResizeStart.height + aiDockResizeStart.y - event.clientY));
+    $('#aiDock').style.setProperty('--ai-dock-width', width + 'px');
+    $('#aiDock').style.setProperty('--ai-dock-height', height + 'px');
+  });
+  function finishAiDockResize(event) {
+    if (!aiDockResizeStart || event.pointerId !== aiDockResizeStart.pointerId) return;
+    aiDockResizeStart = null;
+    const rect = $('#aiDock').getBoundingClientRect();
+    applyAiDockSize({ width: rect.width, height: rect.height }, true);
+  }
+  $('#aiDockResize').addEventListener('pointerup', finishAiDockResize);
+  $('#aiDockResize').addEventListener('pointercancel', finishAiDockResize);
+  $('#aiDockResize').addEventListener('dblclick', () => {
+    try { localStorage.removeItem(AI_DOCK_SIZE_KEY); } catch { /* 忽略存储异常 */ }
+    applyAiDockSize(null);
+  });
+  window.addEventListener('resize', () => {
+    const rect = $('#aiDock').getBoundingClientRect();
+    if (rect.width && rect.height) applyAiDockSize({ width: rect.width, height: rect.height });
+  });
+  loadAiDockSize();
   $('#aiFab').addEventListener('click', () => setAiDock($('#aiDock').hidden));
   $('#aiCloseBtn').addEventListener('click', () => setAiDock(false));
   $('#aiForm').addEventListener('submit', event => { event.preventDefault(); sendAiMessage($('#aiInput').value); });
