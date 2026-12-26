@@ -152,6 +152,11 @@ class Database:
                     if not filters.get("include_extensions"):
                         filters["include_extensions"] = list(DEFAULT_CONFIG["filters"]["include_extensions"])
                     conn.execute("INSERT INTO meta(key,value) VALUES('migrated_video_filter','1')")
+                if not conn.execute("SELECT 1 FROM meta WHERE key='migrated_full_scan_default_v0121'").fetchone():
+                    schedule = raw.setdefault("schedule", {})
+                    if int(schedule.get("full_scan_hours", 0) or 0) == 24:
+                        schedule["full_scan_hours"] = 0
+                    conn.execute("INSERT INTO meta(key,value) VALUES('migrated_full_scan_default_v0121','1')")
                 clean = validate_config(raw)
                 conn.execute(
                     "UPDATE meta SET value=? WHERE key='config'",

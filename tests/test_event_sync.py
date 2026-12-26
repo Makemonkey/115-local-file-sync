@@ -238,6 +238,13 @@ class EventSyncTests(unittest.IsolatedAsyncioTestCase):
     async def test_startup_requires_full_calibration(self):
         self.assertTrue(self.service._pending_full)
         self.assertEqual(self.db.get_config()["schedule"]["full_scan_hours"], 0)
+        config = self.db.get_config()
+        config["schedule"]["full_scan_hours"] = 24
+        self.db.save_config(config)
+        with self.db.transaction() as conn:
+            conn.execute("DELETE FROM meta WHERE key='migrated_full_scan_default_v0121'")
+        migrated = Database(self.tmp.name)
+        self.assertEqual(migrated.get_config()["schedule"]["full_scan_hours"], 0)
         self.assertFalse(self.db.cloud_baseline_ready("/", "0"))
 
     def test_cloud_baseline_persists_even_when_snapshot_is_empty(self):
