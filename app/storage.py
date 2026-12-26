@@ -9,7 +9,7 @@ from urllib.parse import quote
 import httpx
 
 from . import __version__
-from .access_budget import AccessBudget
+from .access_budget import AccessBudget, BudgetExceeded
 from .cloud115 import AuthRequired, CloudError, RateLimited
 from .db import Database, now
 
@@ -51,6 +51,8 @@ class StorageClient:
         self._disk_ttl = 60.0
         self._info: dict[str, Any] | None = None
         self._info_updated = 0.0
+        self._snapshot_cache: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
+        self._snapshot_lock = asyncio.Lock()
 
     async def client(self, timeout: float = 30) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
@@ -107,6 +109,9 @@ class StorageClient:
             raise CloudError("SYNC115_INTERNAL_TOKEN 未配置")
         client = await self.client(config["limits"]["request_timeout_seconds"])
         operation = path.split("?", 1)[0]
+        reservation_id = None
+        if record:
+            reservation_id = self.budget.reserve_request(operation)
         started = time.monotonic()
         status_code: int | None = None
         api_code: str | None = None
@@ -130,8 +135,8 @@ class StorageClient:
                     message = self.sanitize(response.text[:1000], redact)
         except httpx.HTTPError as exc:
             message = self.sanitize(f"无法连接 storage 服务：{type(exc).__name__}", redact)
-            if record:
-                self.budget.record(status_code=None, message=message, operation=operation)
+            if reservation_id:
+                self.budget.settle_reservation(reservation_id, status_code=None, message=message)
                 self.db.log("INFO", f"storage {operation}：other_error，耗时 {time.monotonic() - started:.3f}s")
             raise CloudError(message) from exc
         if isinstance(payload, dict):
@@ -147,13 +152,13 @@ class StorageClient:
         else:
             protocol_error = True
             message = "storage 返回非 JSON 对象"
-        if record:
-            self.budget.record(
+        if reservation_id:
+            self.budget.settle_reservation(
+                reservation_id,
                 status_code=None if protocol_error and (status_code or 0) < 400 else status_code,
                 api_code=api_code,
                 message=message,
                 content_type=content_type,
-                operation=operation,
             )
             self.db.log("INFO", f"storage {operation}：完成，耗时 {time.monotonic() - started:.3f}s")
         if status_code == 401:
@@ -196,12 +201,22 @@ class StorageClient:
             },
             timeout=max(self.db.get_config()["limits"]["request_timeout_seconds"], 300),
             required=("files", "disk"),
+            record=False,
         )
         await self._remember_disk(payload.get("disk"))
         return payload
 
     async def local_browse(self, path: str = "/") -> dict[str, Any]:
-        return await self._request("GET", "/v1/local-browse", params={"path": path})
+        return await self._request("GET", "/v1/local-browse", params={"path": path}, record=False)
+
+    async def watch(self, *, after_version: int = 0, timeout: int = 25) -> dict[str, Any]:
+        return await self._request(
+            "GET", "/v1/watch",
+            params={"after_version": max(0, int(after_version)), "timeout": max(1, min(60, int(timeout)))},
+            timeout=max(self.db.get_config()["limits"]["request_timeout_seconds"], timeout + 10),
+            required=("version", "paths", "full_required", "watcher_ready"),
+            record=False,
+        )
 
     async def account(self) -> dict[str, Any]:
         return await self._request(
@@ -301,23 +316,62 @@ class StorageClient:
             path = "/" + path
         return await self._request("GET", "/v1/browse", params={"path": path})
 
-    async def snapshot(self, target_path: str = "/", *, max_directories: int = 10000) -> dict[str, Any]:
-        return await self._request(
+    def invalidate_snapshot(self) -> None:
+        self._snapshot_cache.clear()
+
+    async def snapshot(self, target_path: str = "/", *, max_directories: int = 10000, use_cache: bool = True) -> dict[str, Any]:
+        key = (normalize_target_path(target_path), int(max_directories))
+        ttl = float(self.db.get_config()["storage"].get("snapshot_ttl_seconds", 300) or 0)
+        if use_cache and ttl > 0:
+            async with self._snapshot_lock:
+                cached = self._snapshot_cache.get(key)
+                if cached and time.monotonic() - cached[0] < ttl:
+                    return cached[1]
+        result = await self._request(
             "GET", "/v1/cloud-list",
-            params={"path": normalize_target_path(target_path), "max_directories": max_directories},
+            params={"path": key[0], "max_directories": key[1]},
             timeout=max(self.db.get_config()["limits"]["request_timeout_seconds"], 1800),
         )
+        if ttl > 0:
+            async with self._snapshot_lock:
+                self._snapshot_cache[key] = (time.monotonic(), result)
+        return result
+
+    async def rename_file(self, file_id: str, target_path: str) -> dict[str, Any]:
+        try:
+            return await self._request("POST", "/v1/files/rename", json={"file_id": str(file_id), "target_path": normalize_target_path(target_path)})
+        finally:
+            self.invalidate_snapshot()
+
+    async def move_file(self, file_id: str, target_path: str) -> dict[str, Any]:
+        try:
+            return await self._request("POST", "/v1/files/move", json={"file_id": str(file_id), "target_path": normalize_target_path(target_path)})
+        finally:
+            self.invalidate_snapshot()
 
     async def ensure_directories(self, paths: list[str]) -> None:
         if paths:
             await self._request("POST", "/v1/directories", json={"paths": [normalize_target_path(path) for path in paths]})
 
     async def rename_folder(self, path: str, new_name: str) -> dict[str, Any]:
-        return await self._request(
-            "POST", "/v1/folders/rename",
-            json={"path": normalize_target_path(path), "new_name": new_name},
-            required=("path", "name", "changed"),
-        )
+        try:
+            return await self._request(
+                "POST", "/v1/folders/rename",
+                json={"path": normalize_target_path(path), "new_name": new_name},
+                required=("path", "name", "changed"),
+            )
+        finally:
+            self.invalidate_snapshot()
+
+    async def delete_empty_folder(self, path: str) -> dict[str, Any]:
+        try:
+            return await self._request(
+                "POST", "/v1/folders/delete",
+                json={"path": normalize_target_path(path)},
+                required=("path", "deleted"),
+            )
+        finally:
+            self.invalidate_snapshot()
 
     async def upload(self, rel_path: str, target_path: str, *, stage: bool = False, part_size_mb: int = 20, source_subdir: str = "/") -> str:
         payload = await self._request(
@@ -341,9 +395,10 @@ class StorageClient:
     async def cancel_upload(self, job_id: str) -> None:
         await self._request("POST", "/v1/jobs/" + quote(job_id, safe="") + "/cancel", allow_empty=True, record=False)
 
-    async def hash_file(self, rel_path: str, source_subdir: str = "/") -> dict[str, Any]:
+    async def hash_file(self, rel_path: str) -> dict[str, Any]:
         return await self._request(
-            "POST", "/v1/hash", json={"rel_path": rel_path, "source_subdir": source_subdir}, required=("sha1", "preid")
+            "GET", "/v1/hash", params={"rel_path": rel_path}, record=False,
+            required=("sha1", "size", "rel_path"),
         )
 
     async def delete_paths(self, paths: list[str]) -> int:

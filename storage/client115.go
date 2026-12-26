@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -151,7 +150,8 @@ type cloudClient struct {
 	hashPath  string
 	hashCache map[string]hashCacheEntry
 
-	pathMu sync.Mutex
+	pathMu     sync.Mutex
+	mutationMu sync.Mutex
 }
 
 type listCacheEntry struct {
@@ -185,13 +185,13 @@ func (f cloudFile) IsDir() bool { return f.Fc == "0" }
 func newCloudClient(dataDir string) *cloudClient {
 	c := &cloudClient{
 		http: &http.Client{
-			Timeout: 60 * time.Second,
+			Timeout: 120 * time.Second,
 			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
 		},
-		authPath:  filepath.Join(dataDir, "auth.json"),
-		hashPath:  filepath.Join(dataDir, "hash-cache.json"),
+		authPath:    filepath.Join(dataDir, "auth.json"),
+		hashPath:    filepath.Join(dataDir, "hash-cache.json"),
 		minInterval: time.Second,
 		pageSize:    200,
 		listCache:   make(map[string]listCacheEntry),
@@ -583,37 +583,69 @@ func (c *cloudClient) currentToken() (string, int) {
 }
 
 func (c *cloudClient) rawRequest(ctx context.Context, method, endpoint string, form url.Values, accessToken string) ([]byte, int, error) {
-	if err := c.waitLimit(ctx); err != nil {
-		return nil, 0, err
-	}
-	var reader io.Reader
-	if form != nil {
-		reader = strings.NewReader(form.Encode())
-	}
-	req, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
-	if err != nil {
-		return nil, 0, errUpstream("115 请求创建失败")
-	}
-	req.Header.Set("User-Agent", userAgent)
-	if form != nil {
-		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	}
-	if accessToken != "" {
-		req.Header.Set("Authorization", "Bearer "+accessToken)
-	}
-	resp, err := c.http.Do(req)
-	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	for attempt := 0; attempt < 3; attempt++ {
+		if err := c.waitLimit(ctx); err != nil {
 			return nil, 0, err
 		}
-		return nil, 0, errUpstream("无法连接 115 服务")
+		var reader io.Reader
+		if form != nil {
+			reader = strings.NewReader(form.Encode())
+		}
+		req, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
+		if err != nil {
+			return nil, 0, errUpstream("115 请求创建失败")
+		}
+		req.Header.Set("User-Agent", userAgent)
+		if form != nil {
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		}
+		if accessToken != "" {
+			req.Header.Set("Authorization", "Bearer "+accessToken)
+		}
+		resp, err := c.http.Do(req)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, 0, ctx.Err()
+			}
+			if method == http.MethodGet && attempt < 2 {
+				if err := waitRetry(ctx, time.Duration(attempt+1)*time.Second); err != nil {
+					return nil, 0, err
+				}
+				continue
+			}
+			return nil, 0, errUpstream("无法连接 115 服务")
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+		resp.Body.Close()
+		if readErr != nil {
+			if method == http.MethodGet && attempt < 2 {
+				if err := waitRetry(ctx, time.Duration(attempt+1)*time.Second); err != nil {
+					return nil, 0, err
+				}
+				continue
+			}
+			return nil, resp.StatusCode, errUpstream("读取 115 响应失败")
+		}
+		if method == http.MethodGet && attempt < 2 && (resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusGatewayTimeout) {
+			if err := waitRetry(ctx, time.Duration(attempt+1)*time.Second); err != nil {
+				return nil, 0, err
+			}
+			continue
+		}
+		return body, resp.StatusCode, nil
 	}
-	defer resp.Body.Close()
-	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-	if readErr != nil {
-		return nil, resp.StatusCode, errUpstream("读取 115 响应失败")
+	return nil, 0, errUpstream("无法连接 115 服务")
+}
+
+func waitRetry(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
 	}
-	return body, resp.StatusCode, nil
 }
 
 // authRequest 调用需要 access token 的开放接口，遇到授权错误自动刷新一次并重试。

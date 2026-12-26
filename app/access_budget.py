@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import threading
 import time
+import uuid
 from typing import Any
 
 from .db import Database
@@ -15,6 +16,7 @@ WINDOW_1H = 3600.0
 WINDOW_24H = 86400.0
 MAX_EVENTS = 5000
 MAX_OPERATION_LENGTH = 64
+LOCAL_OPERATIONS = frozenset({"/v1/scan", "/v1/local-browse"})
 
 BAD_HTTP_STATUS = frozenset({403, 405, 418, 429})
 BAD_API_CODES = frozenset({"406", "770004"})
@@ -38,6 +40,12 @@ DEFAULT_COOLDOWN_MINUTES = 10.0
 DEFAULT_MAX_COOLDOWN_MINUTES = 120.0
 
 DISCLAIMER = "以上仅为根据本地记录的请求次数给出的节奏建议，用来帮助安排同步速度，不预测封禁，也不保证账号安全。"
+
+
+class BudgetExceeded(RuntimeError):
+    def __init__(self, wait_seconds: float):
+        self.wait_seconds = max(1.0, float(wait_seconds))
+        super().__init__(f"统一请求预算已用尽，约 {math.ceil(self.wait_seconds)} 秒后释放额度")
 
 
 def _normalize_code(api_code: str | int | None) -> str:
@@ -151,6 +159,7 @@ class AccessBudget:
     def __init__(self, db: Database):
         self.db = db
         self._lock = threading.RLock()
+        self._reservation_condition = threading.Condition(self._lock)
         self.state = self._load_state()
 
     def _load_state(self) -> dict[str, Any]:
@@ -164,12 +173,15 @@ class AccessBudget:
                     continue
                 outcome = item.get("outcome")
                 timestamp = _finite_number(item.get("t"), -1.0)
-                if outcome not in OUTCOMES or timestamp < 0:
+                operation = str(item.get("operation") or "")[:MAX_OPERATION_LENGTH]
+                if outcome not in OUTCOMES or timestamp < 0 or operation in LOCAL_OPERATIONS:
                     continue
                 events.append({
                     "t": float(timestamp),
                     "outcome": outcome,
-                    "operation": str(item.get("operation") or "")[:MAX_OPERATION_LENGTH],
+                    "operation": operation,
+                    "reserved": bool(item.get("reserved", False)),
+                    "reservation_id": str(item.get("reservation_id") or ""),
                 })
         events = events[-MAX_EVENTS:]
         penalty = raw.get("penalty_level", 0)
@@ -237,12 +249,16 @@ class AccessBudget:
         health = _health(config) if config is not None else self._health_from_db()
         with self._lock:
             exploring = self._is_exploring(timestamp)
-            events = [*self.state["events"], {"t": timestamp, "outcome": outcome, "operation": op}]
+            events = [
+                *[event for event in self.state["events"] if event.get("reserved")],
+                *[event for event in self.state["events"] if not event.get("reserved")],
+                {"t": timestamp, "outcome": outcome, "operation": op, "reserved": False},
+            ]
             cutoff = timestamp - WINDOW_24H
             events = [event for event in events if event["t"] >= cutoff]
             if len(events) > MAX_EVENTS:
                 events = events[-MAX_EVENTS:]
-            self.state["events"] = events
+            self.state["events"] = events[-MAX_EVENTS:]
             if outcome == BAD_OUTCOME:
                 level = min(MAX_PENALTY_LEVEL, int(self.state.get("penalty_level", 0)) + 1)
                 seconds = cooldown_seconds(level, health)
@@ -272,6 +288,107 @@ class AccessBudget:
                 "cooldown_until": self.state["cooldown_until"],
             }
 
+    def reserve_request(
+        self,
+        operation: str = "",
+        *,
+        now: float | None = None,
+    ) -> str:
+        """原子占用一个滚动小时/日请求额度并返回预留 ID；超限时抛出 BudgetExceeded。"""
+        timestamp = time.time() if now is None else float(now)
+        config = self.db.get_config()
+        health = _health(config)
+        hourly_budget = _positive_int(health.get("request_budget_per_hour"), DEFAULT_HOURLY_BUDGET)
+        daily_budget = _positive_int(health.get("request_budget_per_day"), DEFAULT_DAILY_BUDGET)
+        with self._lock:
+            self.state["events"] = [
+                event for event in self.state["events"]
+                if event.get("reserved") or event["t"] >= timestamp - WINDOW_24H
+            ][-MAX_EVENTS:]
+            recent_hour = [event for event in self.state["events"] if timestamp - WINDOW_1H <= event["t"] <= timestamp]
+            recent_day = [event for event in self.state["events"] if timestamp - WINDOW_24H <= event["t"] <= timestamp]
+            waits = []
+            if len(recent_hour) >= hourly_budget:
+                waits.append(max(0.0, min(event["t"] for event in recent_hour) + WINDOW_1H - timestamp))
+            if len(recent_day) >= daily_budget:
+                waits.append(max(0.0, min(event["t"] for event in recent_day) + WINDOW_24H - timestamp))
+            wait = max(waits, default=0.0)
+            if wait > 0:
+                self._save()
+                raise BudgetExceeded(wait)
+            reservation_id = uuid.uuid4().hex
+            self.state["events"].append({
+                "t": timestamp,
+                "outcome": "other_error",
+                "operation": str(operation or "")[:MAX_OPERATION_LENGTH],
+                "reserved": True,
+                "reservation_id": reservation_id,
+            })
+            self._save()
+            return reservation_id
+
+    def settle_reservation(
+        self,
+        reservation_id: str,
+        *,
+        status_code: int | None = None,
+        api_code: str | None = None,
+        message: str = "",
+        content_type: str = "",
+        outcome: str | None = None,
+    ) -> dict[str, Any] | None:
+        if outcome is None:
+            outcome = classify(status_code, api_code, message, content_type)
+        if outcome not in OUTCOMES:
+            raise ValueError("outcome 必须是 success、rate_limited 或 other_error")
+        timestamp = time.time()
+        with self._lock:
+            event = next((item for item in self.state["events"] if item.get("reservation_id") == reservation_id), None)
+            if event is None:
+                return None
+            event["t"] = timestamp
+            event["outcome"] = outcome
+            event["reserved"] = False
+            event.pop("reservation_id", None)
+            self.state["events"] = [
+                item for item in self.state["events"]
+                if item.get("reserved") or item["t"] >= timestamp - WINDOW_24H
+            ]
+            if outcome == BAD_OUTCOME:
+                health = self._health_from_db()
+                level = min(MAX_PENALTY_LEVEL, int(self.state.get("penalty_level", 0)) + 1)
+                self.state["penalty_level"] = level
+                self.state["last_penalty_at"] = timestamp
+                self.state["cooldown_until"] = max(
+                    float(self.state.get("cooldown_until", 0.0)),
+                    timestamp + cooldown_seconds(level, health),
+                )
+                self.state["exploration_samples"] = []
+            self._save()
+            self._reservation_condition.notify_all()
+            return {"time": timestamp, "outcome": outcome, "operation": event["operation"]}
+
+    def wait_seconds(self, *, now: float | None = None) -> float:
+        timestamp = time.time() if now is None else float(now)
+        config = self.db.get_config()
+        health = _health(config)
+        hourly_budget = _positive_int(health.get("request_budget_per_hour"), DEFAULT_HOURLY_BUDGET)
+        daily_budget = _positive_int(health.get("request_budget_per_day"), DEFAULT_DAILY_BUDGET)
+        with self._lock:
+            self.state["events"] = [
+                event for event in self.state["events"]
+                if event.get("reserved") or event["t"] >= timestamp - WINDOW_24H
+            ][-MAX_EVENTS:]
+            recent_hour = [event for event in self.state["events"] if timestamp - WINDOW_1H <= event["t"] <= timestamp]
+            recent_day = [event for event in self.state["events"] if timestamp - WINDOW_24H <= event["t"] <= timestamp]
+            waits = []
+            if len(recent_hour) >= hourly_budget:
+                waits.append(max(0.0, min(event["t"] for event in recent_hour) + WINDOW_1H - timestamp))
+            if len(recent_day) >= daily_budget:
+                waits.append(max(0.0, min(event["t"] for event in recent_day) + WINDOW_24H - timestamp))
+            self._save()
+            return max(waits, default=0.0)
+
     def snapshot(self, config: dict[str, Any], *, now: float | None = None) -> dict[str, Any]:
         timestamp = time.time() if now is None else float(now)
         health = _health(config)
@@ -289,9 +406,13 @@ class AccessBudget:
         cutoff_1h = timestamp - WINDOW_1H
         cutoff_prev = timestamp - 2 * WINDOW_1H
         cutoff_24h = timestamp - WINDOW_24H
-        recent_events = [event for event in events if cutoff_1h <= event["t"] <= timestamp]
-        previous_events = [event for event in events if cutoff_prev <= event["t"] < cutoff_1h]
-        day_events = [event for event in events if cutoff_24h <= event["t"] <= timestamp]
+        reserved_events = [event for event in events if event.get("reserved")]
+        counted_events = [event for event in events if not event.get("reserved")]
+        recent_events = [event for event in counted_events if cutoff_1h <= event["t"] <= timestamp]
+        previous_events = [event for event in counted_events if cutoff_prev <= event["t"] < cutoff_1h]
+        day_events = [event for event in counted_events if cutoff_24h <= event["t"] <= timestamp]
+        reserved_hour = sum(1 for event in reserved_events if cutoff_1h <= event["t"] <= timestamp)
+        reserved_day = sum(1 for event in reserved_events if cutoff_24h <= event["t"] <= timestamp)
 
         window_1h = _summarize(recent_events, hourly_budget)
         window_24h = _summarize(day_events, daily_budget)
@@ -317,10 +438,10 @@ class AccessBudget:
 
         hourly_used = window_1h["total"]
         daily_used = window_24h["total"]
-        hourly_pct = window_1h["used_percent"]
-        daily_pct = window_24h["used_percent"]
-        hourly_exhausted = hourly_used >= hourly_budget
-        daily_exhausted = daily_used >= daily_budget
+        hourly_pct = round((hourly_used + reserved_hour) / hourly_budget * 100.0, 1) if hourly_budget > 0 else 0.0
+        daily_pct = round((daily_used + reserved_day) / daily_budget * 100.0, 1) if daily_budget > 0 else 0.0
+        hourly_exhausted = hourly_used + reserved_hour >= hourly_budget
+        daily_exhausted = daily_used + reserved_day >= daily_budget
 
         recent_bad = window_1h["bad"]
         recent_other = window_1h["other"]
@@ -359,12 +480,16 @@ class AccessBudget:
         if exploring:
             factor = max(factor, 1.0 / EXPLORATION_PACE)
         interval = math.ceil(base_interval * factor)
+        if hourly_exhausted or daily_exhausted:
+            interval = max(interval, budget_wait)
         budget_wait = 0
-        if hourly_exhausted and recent_events:
-            oldest = min(event["t"] for event in recent_events)
+        hourly_counted = [*recent_events, *(event for event in reserved_events if cutoff_1h <= event["t"] <= timestamp)]
+        daily_counted = [*day_events, *(event for event in reserved_events if cutoff_24h <= event["t"] <= timestamp)]
+        if hourly_exhausted and hourly_counted:
+            oldest = min(event["t"] for event in hourly_counted)
             budget_wait = max(budget_wait, math.ceil(oldest + WINDOW_1H - timestamp))
-        if daily_exhausted and day_events:
-            oldest = min(event["t"] for event in day_events)
+        if daily_exhausted and daily_counted:
+            oldest = min(event["t"] for event in daily_counted)
             budget_wait = max(budget_wait, math.ceil(oldest + WINDOW_24H - timestamp))
         if budget_wait > 0:
             interval = max(interval, budget_wait)
@@ -495,6 +620,8 @@ class AccessBudget:
             "daily_budget": daily_budget,
             "hourly_used": hourly_used,
             "daily_used": daily_used,
+            "hourly_reserved": reserved_hour,
+            "daily_reserved": reserved_day,
             "hourly_used_percent": hourly_pct,
             "daily_used_percent": daily_pct,
             "budget_warning_percent": warning_percent,

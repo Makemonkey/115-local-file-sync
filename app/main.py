@@ -15,12 +15,12 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import ai_assistant, notify, __version__
-from .access_budget import AccessBudget
+from .access_budget import AccessBudget, BudgetExceeded
 from .cloud115 import Cloud115, CloudError
 from .config import AppConfig
 from .db import Database
 from .health import AccountMonitor
-from .storage import StorageClient, normalize_target_path
+from .storage import StorageClient, join_target_path, normalize_target_path
 from .sync import SyncService
 
 VERSION = __version__
@@ -53,16 +53,20 @@ async def lifespan(app: FastAPI):
     os.chmod(db.path, 0o600)
     db.log("INFO", f"115 本地文件同步器 v{VERSION} 启动")
     await monitor.start()
+    db.log("INFO", "启动流程：账号监控已启动")
     try:
         await storage.restore_authorization()
     except CloudError:
         db.log("WARNING", "storage 暂时不可达，旧版本地凭据已保留，将在账号检测时重试迁移")
+    db.log("INFO", "启动流程：本地凭据检查完成")
     try:
         config = db.get_config()
         await storage.update_settings(config["limits"]["api_interval_seconds"], config["storage"]["cloud_page_size"], config["storage"]["local_root"])
     except CloudError:
         pass
+    db.log("INFO", "启动流程：storage 设置已同步")
     await sync.start()
+    db.log("INFO", "启动流程：同步任务已启动")
     try:
         yield
     finally:
@@ -107,6 +111,16 @@ async def value_error_handler(request: Request, exc: ValueError):
     return JSONResponse(status_code=422, content={"detail": str(exc)})
 
 
+@app.exception_handler(BudgetExceeded)
+async def budget_exceeded_handler(request: Request, exc: BudgetExceeded):
+    retry_after = max(1, int(exc.wait_seconds))
+    return JSONResponse(
+        status_code=429,
+        content={"detail": str(exc), "retry_after": retry_after},
+        headers={"Retry-After": str(retry_after)},
+    )
+
+
 @app.get("/api/health")
 async def health():
     return {"ok": True, "version": VERSION, "time": time.time()}
@@ -131,6 +145,8 @@ async def put_config(request: Request):
     if incoming.get("ai", {}).get("api_key") == "********":
         incoming["ai"]["api_key"] = previous["ai"]["api_key"]
     config = db.save_config(incoming)
+    if any(previous[section] != config[section] for section in ("filters", "policies", "storage")):
+        sync.request_compare(full=True)
     await storage.update_settings(config["limits"]["api_interval_seconds"], config["storage"]["cloud_page_size"], config["storage"]["local_root"])
     db.log("INFO", "配置已保存到持久化目录")
     return {"ok": True, "config": public_config(config)}
@@ -139,6 +155,7 @@ async def put_config(request: Request):
 @app.post("/api/config/reset", dependencies=[Depends(require_admin)])
 async def reset_config():
     config = db.save_config(AppConfig().to_dict())
+    sync.request_compare(full=True)
     await storage.update_settings(config["limits"]["api_interval_seconds"], config["storage"]["cloud_page_size"], config["storage"]["local_root"])
     db.log("WARNING", "配置已恢复默认值")
     return {"ok": True, "config": public_config(config)}
@@ -156,6 +173,7 @@ async def config_import(request: Request):
     payload = body_dict(await request.json())
     incoming = payload.get("config") if isinstance(payload.get("config"), dict) else payload
     config = db.save_config(incoming)
+    sync.request_compare(full=True)
     await storage.update_settings(config["limits"]["api_interval_seconds"], config["storage"]["cloud_page_size"], config["storage"]["local_root"])
     db.log("WARNING", "已从配置备份恢复配置")
     return {"ok": True, "config": public_config(config)}
@@ -344,6 +362,11 @@ async def auth_status():
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
+@app.get("/api/auth/device/status", dependencies=[Depends(require_admin)])
+async def auth_device_status():
+    return {"device": cloud.device_status()}
+
+
 @app.post("/api/auth/device", dependencies=[Depends(require_admin)])
 async def auth_device(request: Request):
     payload = body_dict(await request.json())
@@ -397,8 +420,9 @@ async def stats():
 
 
 @app.post("/api/compare/start", dependencies=[Depends(require_admin)])
-async def compare_start():
-    result = await sync.request_compare()
+async def compare_start(request: Request):
+    data = body_dict(await request.json())
+    result = await sync.request_compare(full=bool(data.get("full", False)))
     return {"ok": True, **result}
 
 
@@ -447,6 +471,67 @@ async def compare_item_delete(request: Request):
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"ok": True, **result}
+
+
+@app.post("/api/compare/results/clear", dependencies=[Depends(require_admin)])
+async def compare_results_clear():
+    if sync.busy or sync.compare_busy:
+        raise HTTPException(status_code=409, detail="请先等待同步或目录比对结束")
+    return {"ok": True, **db.clear_compare_results()}
+
+
+@app.post("/api/compare/directory/fix", dependencies=[Depends(require_admin)])
+async def compare_directory_fix(request: Request):
+    data = body_dict(await request.json())
+    action = str(data.get("action") or "").strip()
+    rel_path = str(data.get("rel_path") or "").strip().strip("/")
+    if action not in {"create_cloud", "delete_cloud"}:
+        raise HTTPException(status_code=422, detail="未知的一键修改动作")
+    if sync.busy or sync.compare_busy:
+        raise HTTPException(status_code=409, detail="请先等待同步或目录比对结束")
+    config = db.get_config()
+    target_path = normalize_target_path(config["storage"]["target_path"])
+    rows = db.compare_directory_items()
+    if action == "create_cloud":
+        targets = [
+            row for row in rows
+            if row["status"] == "local_only" and (not rel_path or row["rel_path"] == rel_path)
+        ]
+        if rel_path and not targets:
+            raise HTTPException(status_code=404, detail="没有找到该需要补建的云端目录")
+        if not targets:
+            return {"ok": True, "action": action, "fixed": 0, "removed": 0}
+        paths = [join_target_path(target_path, row["rel_path"]) for row in targets]
+        try:
+            await storage.ensure_directories(paths)
+        except CloudError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        storage.invalidate_snapshot()
+        removed = db.delete_compare_directories([row["rel_path"] for row in targets])
+        db.log("INFO", f"一键补建云端目录 {len(paths)} 个")
+        return {"ok": True, "action": action, "fixed": len(paths), "removed": removed}
+    targets = [
+        row for row in rows
+        if row["status"] == "cloud_only" and int(row.get("cloud_files") or 0) == 0
+        and int(row.get("cloud_subdirs") or 0) == 0 and (not rel_path or row["rel_path"] == rel_path)
+    ]
+    if rel_path and not targets:
+        if any(row["rel_path"] == rel_path for row in rows):
+            raise HTTPException(status_code=409, detail="云端目录不是空的，不能一键删除")
+        raise HTTPException(status_code=404, detail="没有找到该云端目录")
+    if not targets:
+        return {"ok": True, "action": action, "fixed": 0, "removed": 0}
+    fixed = 0
+    for row in targets:
+        try:
+            result = await storage.delete_empty_folder(join_target_path(target_path, row["rel_path"]))
+        except CloudError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if result.get("deleted"):
+            fixed += 1
+    removed = db.delete_compare_directories([row["rel_path"] for row in targets])
+    db.log("INFO", f"一键删除云端空目录 {fixed} 个")
+    return {"ok": True, "action": action, "fixed": fixed, "removed": removed}
 
 
 @app.post("/api/compare/item/sync", dependencies=[Depends(require_admin)])

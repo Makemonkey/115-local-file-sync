@@ -89,7 +89,10 @@ class Database:
                 CREATE TABLE IF NOT EXISTS compare_directories (
                     id INTEGER PRIMARY KEY AUTOINCREMENT, rel_path TEXT NOT NULL,
                     status TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '',
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    local_exists INTEGER NOT NULL DEFAULT 0, cloud_exists INTEGER NOT NULL DEFAULT 0,
+                    cloud_id TEXT NOT NULL DEFAULT '', local_files INTEGER NOT NULL DEFAULT 0,
+                    cloud_files INTEGER NOT NULL DEFAULT 0, cloud_subdirs INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE INDEX IF NOT EXISTS idx_compare_directories_status ON compare_directories(status, rel_path);
                 """
@@ -112,6 +115,17 @@ class Database:
                 conn.execute("ALTER TABLE compare_tasks ADD COLUMN progress_total INTEGER NOT NULL DEFAULT 0")
             if "phase" not in compare_columns:
                 conn.execute("ALTER TABLE compare_tasks ADD COLUMN phase TEXT NOT NULL DEFAULT ''")
+            directory_columns = {row["name"] for row in conn.execute("PRAGMA table_info(compare_directories)")}
+            for name, definition in (
+                ("local_exists", "INTEGER NOT NULL DEFAULT 0"),
+                ("cloud_exists", "INTEGER NOT NULL DEFAULT 0"),
+                ("cloud_id", "TEXT NOT NULL DEFAULT ''"),
+                ("local_files", "INTEGER NOT NULL DEFAULT 0"),
+                ("cloud_files", "INTEGER NOT NULL DEFAULT 0"),
+                ("cloud_subdirs", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if name not in directory_columns:
+                    conn.execute(f"ALTER TABLE compare_directories ADD COLUMN {name} {definition}")
             conn.execute("UPDATE jobs SET target_path='/' WHERE target_path=''")
             row = conn.execute("SELECT value FROM meta WHERE key='config'").fetchone()
             if row:
@@ -301,7 +315,8 @@ class Database:
     def compare_directory_items(self, limit: int = 20000) -> list[dict[str, Any]]:
         with self._lock, self.connect() as conn:
             rows = conn.execute(
-                "SELECT rel_path,status,detail,updated_at FROM compare_directories "
+                "SELECT rel_path,status,detail,updated_at,local_exists,cloud_exists,cloud_id,"
+                "local_files,cloud_files,cloud_subdirs FROM compare_directories "
                 "ORDER BY CASE status WHEN 'local_only' THEN 0 ELSE 1 END,rel_path LIMIT ?",
                 (limit,),
             ).fetchall()
@@ -311,6 +326,16 @@ class Database:
         with self._lock, self.connect() as conn:
             rows = conn.execute("SELECT status,COUNT(*) AS count FROM compare_directories GROUP BY status").fetchall()
         return {row["status"]: int(row["count"]) for row in rows}
+
+    def delete_compare_directories(self, rel_paths: list[str]) -> int:
+        if not rel_paths:
+            return 0
+        removed = 0
+        with self.transaction() as conn:
+            for rel_path in rel_paths:
+                cur = conn.execute("DELETE FROM compare_directories WHERE rel_path=?", (rel_path,))
+                removed += int(cur.rowcount)
+        return removed
 
     def remove_compare_item(self, rel_path: str, target_path: str, target_cid: str) -> dict[str, int]:
         with self.transaction() as conn:
@@ -335,6 +360,22 @@ class Database:
                     (counts.get("pending", 0), counts.get("skipped", 0), counts.get("conflict", 0), counts.get("cloud_extra", 0), task["id"]),
                 )
         return {"removed_items": int(item_cur.rowcount), "removed_jobs": int(job_cur.rowcount)}
+
+    def clear_compare_results(self) -> dict[str, int]:
+        with self.transaction() as conn:
+            item_cur = conn.execute("DELETE FROM compare_items")
+            directory_cur = conn.execute("DELETE FROM compare_directories")
+            job_cur = conn.execute(
+                "DELETE FROM jobs WHERE state IN ('pending','conflict','failed')"
+            )
+            conn.execute(
+                "UPDATE compare_tasks SET todo=0,skipped=0,conflicts=0,delete_cloud=0"
+            )
+        return {
+            "removed_items": int(item_cur.rowcount),
+            "removed_directories": int(directory_cur.rowcount),
+            "removed_jobs": int(job_cur.rowcount),
+        }
 
     def get_job(self, rel_path: str, target_path: str, target_cid: str) -> dict[str, Any] | None:
         with self._lock, self.connect() as conn:
@@ -426,12 +467,21 @@ class Database:
                     changed_any = True
                 conn.execute("DELETE FROM files WHERE rel_path=?", (rel_path,))
                 conn.execute(
-                    "DELETE FROM jobs WHERE rel_path=? AND target_path=? AND state IN ('pending','conflict')",
+                    "DELETE FROM jobs WHERE rel_path=? AND target_path=? AND state IN ('pending','failed','conflict')",
                     (rel_path, target_path),
                 )
         return changed_any, deleted_present
 
-    def upsert_file_hash(self, rel_path: str, sha1: str, preid: str) -> None:
+    def get_file_hash(self, rel_path: str, size: int, mtime: float) -> str:
+        with self._lock, self.connect() as conn:
+            row = conn.execute("SELECT size,mtime,sha1 FROM files WHERE rel_path=?", (rel_path,)).fetchone()
+        if not row or not row["sha1"] or int(row["size"]) != int(size):
+            return ""
+        if mtime and abs(float(row["mtime"]) - float(mtime)) > 1.0:
+            return ""
+        return str(row["sha1"])
+
+    def upsert_file_hash(self, rel_path: str, sha1: str, preid: str = "") -> None:
         with self.transaction() as conn:
             conn.execute("UPDATE files SET sha1=?,preid=? WHERE rel_path=?", (sha1, preid, rel_path))
 

@@ -57,6 +57,7 @@ class Cloud115:
         self._last_request = 0.0
         self._client: httpx.AsyncClient | None = None
         self._callback_lock = asyncio.Lock()
+        self._device_lock = asyncio.Lock()
         self.device: DeviceFlow | None = None
 
     async def client(self, timeout: float = 30) -> httpx.AsyncClient:
@@ -105,31 +106,34 @@ class Cloud115:
         return payload
 
     async def start_device(self, client_id: str, poll_interval: float) -> dict[str, Any]:
-        await self.cancel_device()
-        verifier = random.randbytes(64).hex()
-        challenge = base64.b64encode(hashlib.sha256(verifier.encode()).digest()).decode()
-        payload = await self._post_auth(
-            "/open/authDeviceCode",
-            {"client_id": client_id, "code_challenge": challenge, "code_challenge_method": "sha256"},
-        )
-        data = payload.get("data") or payload
-        uid, qrcode_content = data.get("uid"), data.get("qrcode")
-        if not uid or not qrcode_content:
-            raise CloudError("设备码响应缺少 uid 或二维码")
-        auth_url = qrcode_content if str(qrcode_content).startswith("http") else "https://115.com/?auth=" + str(qrcode_content)
-        stream = io.BytesIO()
-        qrcode.make(auth_url).save(stream, format="PNG")
-        encoded = base64.b64encode(stream.getvalue()).decode()
-        self.device = DeviceFlow(
-            client_id=client_id, uid=str(uid), verifier=verifier, qrcode=str(qrcode_content),
-            auth_url=auth_url, qr_data_url="data:image/png;base64," + encoded,
-            expires_at=time.time() + 180,
-            status_time=int(data.get("time") or time.time() * 1000),
-            status_sign=str(data.get("sign") or ""),
-        )
-        self.device.task = asyncio.create_task(self._poll_device(poll_interval))
-        self.db.log("INFO", f"已创建 AppID {client_id} 的设备授权，等待扫码")
-        return self.device_status()
+        async with self._device_lock:
+            if self.device and self.device.status in {"pending", "scanned"} and time.time() < self.device.expires_at:
+                return self.device_status()
+            await self.cancel_device()
+            verifier = random.randbytes(64).hex()
+            challenge = base64.b64encode(hashlib.sha256(verifier.encode()).digest()).decode()
+            payload = await self._post_auth(
+                "/open/authDeviceCode",
+                {"client_id": client_id, "code_challenge": challenge, "code_challenge_method": "sha256"},
+            )
+            data = payload.get("data") or payload
+            uid, qrcode_content = data.get("uid"), data.get("qrcode")
+            if not uid or not qrcode_content:
+                raise CloudError("设备码响应缺少 uid 或二维码")
+            auth_url = qrcode_content if str(qrcode_content).startswith("http") else "https://115.com/?auth=" + str(qrcode_content)
+            stream = io.BytesIO()
+            qrcode.make(auth_url).save(stream, format="PNG")
+            encoded = base64.b64encode(stream.getvalue()).decode()
+            self.device = DeviceFlow(
+                client_id=client_id, uid=str(uid), verifier=verifier, qrcode=str(qrcode_content),
+                auth_url=auth_url, qr_data_url="data:image/png;base64," + encoded,
+                expires_at=time.time() + 180,
+                status_time=int(data.get("time") or time.time() * 1000),
+                status_sign=str(data.get("sign") or ""),
+            )
+            self.device.task = asyncio.create_task(self._poll_device(poll_interval))
+            self.db.log("INFO", f"已创建 AppID {client_id} 的设备授权，等待扫码")
+            return self.device_status()
 
     def device_status(self) -> dict[str, Any]:
         device = self.device

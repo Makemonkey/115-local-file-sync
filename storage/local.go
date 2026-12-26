@@ -11,7 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
+	"time"
 )
 
 var rootFS = struct {
@@ -126,17 +126,6 @@ type diskInfo struct {
 	Total int64 `json:"total"`
 	Used  int64 `json:"used"`
 	Free  int64 `json:"free"`
-}
-
-func sourceDisk(root string) (map[string]any, bool) {
-	var stat syscall.Statfs_t
-	if err := syscall.Statfs(root, &stat); err != nil {
-		return nil, false
-	}
-	total := int64(stat.Blocks) * int64(stat.Bsize)
-	free := int64(stat.Bavail) * int64(stat.Bsize)
-	used := total - int64(stat.Bfree)*int64(stat.Bsize)
-	return map[string]any{"total": total, "used": used, "free": free}, true
 }
 
 func cleanMountPath(raw string) (string, error) {
@@ -265,10 +254,11 @@ func (f scanFilter) relAllowed(rel string) bool {
 }
 
 type localWatchState struct {
-	mu      sync.Mutex
-	root    string
-	files   map[string]scanFile
-	tracker *changeTracker
+	mu           sync.Mutex
+	root         string
+	files        map[string]scanFile
+	tracker      *changeTracker
+	watchVersion int64
 }
 
 var localWatch = &localWatchState{}
@@ -281,6 +271,9 @@ func (s *localWatchState) ensureWatcher(root string) *changeTracker {
 	}
 	if s.tracker != nil {
 		s.tracker.close()
+		if version := s.tracker.currentVersion(); version > s.watchVersion {
+			s.watchVersion = version
+		}
 		s.tracker = nil
 	}
 	s.root = root
@@ -288,9 +281,17 @@ func (s *localWatchState) ensureWatcher(root string) *changeTracker {
 	if _, err := os.Stat(root); err != nil {
 		return nil
 	}
-	tracker := newChangeTracker(root)
+	version := s.watchVersion
+	restarted := version > 0
+	if restarted {
+		version++
+	} else {
+		version = 1
+	}
+	tracker := newChangeTracker(root, version, restarted)
 	if tracker.ready() {
 		s.tracker = tracker
+		s.watchVersion = tracker.currentVersion()
 		return tracker
 	}
 	tracker.close()
@@ -325,6 +326,9 @@ func resetLocalWatcher() {
 	defer localWatch.mu.Unlock()
 	if localWatch.tracker != nil {
 		localWatch.tracker.close()
+		if version := localWatch.tracker.currentVersion(); version > localWatch.watchVersion {
+			localWatch.watchVersion = version
+		}
 		localWatch.tracker = nil
 	}
 	localWatch.root = ""
@@ -338,6 +342,17 @@ func closeLocalWatcher() {
 func localWatcherReady(root string) bool {
 	localWatch.ensureWatcher(root)
 	return localWatch.readyFor(root)
+}
+
+func (s *localWatchState) watch(ctx context.Context, root string, afterVersion int64, timeout time.Duration) watchResult {
+	tracker := s.ensureWatcher(root)
+	if tracker == nil {
+		s.mu.Lock()
+		version := s.watchVersion
+		s.mu.Unlock()
+		return watchResult{Version: version, Paths: []string{}, FullRequired: true, WatcherReady: false}
+	}
+	return tracker.watch(ctx, afterVersion, timeout)
 }
 
 func scanSource(ctx context.Context, root string, excludeExtensions, excludeDirKeywords, includeExtensions []string, cache *cloudClient) ([]scanFile, []scanDirectory, map[string]any, bool) {

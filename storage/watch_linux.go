@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"log"
 	"os"
 	"path"
@@ -27,12 +28,20 @@ type changeTracker struct {
 	dirty     map[string]bool
 	overflow  bool
 	readyFlag bool
+	closed    bool
+	events    *watchEventLog
 	stopCh    chan struct{}
 	doneCh    chan struct{}
 }
 
-func newChangeTracker(root string) *changeTracker {
-	t := &changeTracker{root: filepath.Clean(root), fd: -1, stopCh: make(chan struct{}), doneCh: make(chan struct{})}
+func newChangeTracker(root string, version int64, restarted bool) *changeTracker {
+	t := &changeTracker{
+		root:   filepath.Clean(root),
+		fd:     -1,
+		events: newWatchEventLog(version, restarted),
+		stopCh: make(chan struct{}),
+		doneCh: make(chan struct{}),
+	}
 	fd, err := syscall.InotifyInit1(syscall.IN_CLOEXEC | syscall.IN_NONBLOCK)
 	if err != nil {
 		log.Printf("inotify_init1 失败：%v", err)
@@ -53,23 +62,51 @@ func newChangeTracker(root string) *changeTracker {
 }
 
 func (t *changeTracker) ready() bool {
-	return t != nil && t.readyFlag
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.readyFlag
 }
 
 func (t *changeTracker) close() {
-	if t == nil || !t.readyFlag {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	if !t.readyFlag || t.closed {
+		t.mu.Unlock()
 		return
 	}
 	t.readyFlag = false
+	t.closed = true
 	close(t.stopCh)
-	if t.fd >= 0 {
-		_ = syscall.Close(t.fd)
-		t.fd = -1
+	fd := t.fd
+	t.fd = -1
+	t.events.notify()
+	t.mu.Unlock()
+	if fd >= 0 {
+		_ = syscall.Close(fd)
 	}
 	select {
 	case <-t.doneCh:
 	case <-time.After(500 * time.Millisecond):
 	}
+}
+
+func (t *changeTracker) currentVersion() int64 {
+	if t == nil {
+		return 0
+	}
+	return t.events.currentVersion()
+}
+
+func (t *changeTracker) watch(ctx context.Context, afterVersion int64, timeout time.Duration) watchResult {
+	if t == nil {
+		return watchResult{Paths: []string{}, FullRequired: true}
+	}
+	return t.events.wait(ctx, afterVersion, timeout, t.ready)
 }
 
 func (t *changeTracker) addRecursive(relDir string) error {
@@ -125,6 +162,7 @@ func (t *changeTracker) addRecursiveLocked(relDir string) error {
 
 func (t *changeTracker) loop() {
 	defer close(t.doneCh)
+	fd := t.fd
 	buffer := make([]byte, 64*1024)
 	for {
 		select {
@@ -132,7 +170,7 @@ func (t *changeTracker) loop() {
 			return
 		default:
 		}
-		count, err := syscall.Read(t.fd, buffer)
+		count, err := syscall.Read(fd, buffer)
 		if err != nil {
 			if err == syscall.EAGAIN || err == syscall.EINTR || err == syscall.EWOULDBLOCK {
 				select {
@@ -142,6 +180,10 @@ func (t *changeTracker) loop() {
 				}
 				continue
 			}
+			t.mu.Lock()
+			t.readyFlag = false
+			t.events.notify()
+			t.mu.Unlock()
 			return
 		}
 		if count <= 0 {
@@ -173,6 +215,7 @@ func (t *changeTracker) handleEvent(wd int, mask uint32, name string) {
 	if mask&syscall.IN_Q_OVERFLOW != 0 {
 		t.overflow = true
 		t.dirty = make(map[string]bool)
+		t.events.add(nil, true)
 		return
 	}
 	wdRel, ok := t.wdToRel[wd]
@@ -180,8 +223,10 @@ func (t *changeTracker) handleEvent(wd int, mask uint32, name string) {
 		delete(t.wdToRel, wd)
 		if ok && wdRel != "." {
 			t.dirty[wdRel] = true
+			t.events.add([]string{wdRel}, false)
 		} else if ok {
 			t.overflow = true
+			t.events.add(nil, true)
 		}
 		return
 	}
@@ -192,9 +237,11 @@ func (t *changeTracker) handleEvent(wd int, mask uint32, name string) {
 		rel := path.Clean(path.Join(wdRel, name))
 		if rel == "." {
 			t.overflow = true
+			t.events.add(nil, true)
 			return
 		}
 		t.dirty[rel] = true
+		t.events.add([]string{rel}, false)
 		if mask&syscall.IN_ISDIR != 0 && mask&(syscall.IN_CREATE|syscall.IN_MOVED_TO) != 0 {
 			_ = t.addRecursiveLocked(rel)
 		}
@@ -203,19 +250,24 @@ func (t *changeTracker) handleEvent(wd int, mask uint32, name string) {
 	if mask&(syscall.IN_DELETE_SELF|syscall.IN_MOVE_SELF|syscall.IN_ATTRIB) != 0 {
 		if wdRel == "." {
 			t.overflow = true
+			t.events.add(nil, true)
 		} else {
 			t.dirty[wdRel] = true
+			t.events.add([]string{wdRel}, false)
 		}
 	}
 }
 
 // popChanges 取出并清空当前累积的变更路径；overflow 表示事件队列溢出，需要全量扫描。
 func (t *changeTracker) popChanges() ([]string, bool) {
-	if t == nil || !t.readyFlag {
+	if t == nil || !t.ready() {
 		return nil, true
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if !t.readyFlag {
+		return nil, true
+	}
 	if t.overflow {
 		t.overflow = false
 		t.dirty = make(map[string]bool)

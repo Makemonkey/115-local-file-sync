@@ -206,14 +206,24 @@ func (s *service) handleV1(w http.ResponseWriter, r *http.Request) {
 		s.handleBrowse(w, r)
 	case r.URL.Path == "/v1/cloud-list" && r.Method == http.MethodGet:
 		s.handleCloudList(w, r)
+	case r.URL.Path == "/v1/snapshot" && r.Method == http.MethodGet:
+		s.handleCloudList(w, r)
 	case r.URL.Path == "/v1/local-browse" && r.Method == http.MethodGet:
 		s.handleLocalBrowse(w, r)
 	case r.URL.Path == "/v1/scan" && r.Method == http.MethodPost:
 		s.handleScan(w, r)
+	case r.URL.Path == "/v1/watch" && r.Method == http.MethodGet:
+		s.handleWatch(w, r)
 	case r.URL.Path == "/v1/directories" && r.Method == http.MethodPost:
 		s.handleDirectories(w, r)
 	case r.URL.Path == "/v1/folders/rename" && r.Method == http.MethodPost:
 		s.handleRenameFolder(w, r)
+	case r.URL.Path == "/v1/folders/delete" && r.Method == http.MethodPost:
+		s.handleDeleteFolder(w, r)
+	case r.URL.Path == "/v1/files/rename" && r.Method == http.MethodPost:
+		s.handleRenameFile(w, r)
+	case r.URL.Path == "/v1/files/move" && r.Method == http.MethodPost:
+		s.handleMoveFile(w, r)
 	case r.URL.Path == "/v1/upload" && r.Method == http.MethodPost:
 		s.handleUpload(w, r)
 	case strings.HasPrefix(r.URL.Path, "/v1/jobs/"):
@@ -222,7 +232,7 @@ func (s *service) handleV1(w http.ResponseWriter, r *http.Request) {
 		s.handleLink(w, r)
 	case r.URL.Path == "/v1/delete" && r.Method == http.MethodPost:
 		s.handleDelete(w, r)
-	case r.URL.Path == "/v1/hash" && r.Method == http.MethodPost:
+	case r.URL.Path == "/v1/hash" && (r.Method == http.MethodGet || r.Method == http.MethodPost):
 		s.handleHash(w, r)
 	case r.URL.Path == "/v1/settings" && r.Method == http.MethodPost:
 		s.handleSettings(w, r)
@@ -435,6 +445,25 @@ func (s *service) handleScan(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *service) handleWatch(w http.ResponseWriter, r *http.Request) {
+	afterVersion, err := strconv.ParseInt(r.URL.Query().Get("after_version"), 10, 64)
+	if err != nil || afterVersion < 0 {
+		writeError(w, r, http.StatusBadRequest, "after_version 必须是非负整数")
+		return
+	}
+	timeout := 25
+	if rawTimeout := r.URL.Query().Get("timeout"); rawTimeout != "" {
+		parsed, parseErr := strconv.Atoi(rawTimeout)
+		if parseErr != nil || parsed < 1 || parsed > 60 {
+			writeError(w, r, http.StatusBadRequest, "timeout 必须是 1..60 的整数")
+			return
+		}
+		timeout = parsed
+	}
+	result := localWatch.watch(r.Context(), effectiveSourceRoot(), afterVersion, time.Duration(timeout)*time.Second)
+	writeJSON(w, http.StatusOK, result)
+}
+
 func (s *service) handleDirectories(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Paths []string `json:"paths"`
@@ -494,6 +523,47 @@ func (s *service) handleRenameFolder(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, result)
+}
+
+func (s *service) handleDeleteFolder(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Path string `json:"path"`
+	}
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	result, err := s.cloud.deleteEmptyFolder(r.Context(), body.Path)
+	if err != nil {
+		writeUpstreamError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+func (s *service) handleRenameFile(w http.ResponseWriter, r *http.Request) {
+	s.handleFileRelocation(w, r, "重命名", s.cloud.renameFile)
+}
+
+func (s *service) handleMoveFile(w http.ResponseWriter, r *http.Request) {
+	s.handleFileRelocation(w, r, "移动", s.cloud.moveFile)
+}
+
+func (s *service) handleFileRelocation(w http.ResponseWriter, r *http.Request, operation string, relocate func(context.Context, string, string) (map[string]any, error)) {
+	var body struct {
+		FileID     string `json:"file_id"`
+		TargetPath string `json:"target_path"`
+	}
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	result, err := relocate(r.Context(), body.FileID, body.TargetPath)
+	if err != nil {
+		log.Printf("云端文件%s失败 file_id=%s target_path=%s: %v", operation, body.FileID, body.TargetPath, err)
+		writeUpstreamError(w, r, err)
+		return
+	}
+	log.Printf("云端文件%s成功 file_id=%s target_path=%s", operation, body.FileID, body.TargetPath)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "file": result})
 }
 
 func (s *service) handleUpload(w http.ResponseWriter, r *http.Request) {
@@ -627,7 +697,10 @@ func (s *service) handleHash(w http.ResponseWriter, r *http.Request) {
 		RelPath      string `json:"rel_path"`
 		SourceSubdir string `json:"source_subdir"`
 	}
-	if !decodeJSON(w, r, &body) {
+	if r.Method == http.MethodGet {
+		body.RelPath = r.URL.Query().Get("rel_path")
+		body.SourceSubdir = r.URL.Query().Get("source_subdir")
+	} else if !decodeJSON(w, r, &body) {
 		return
 	}
 	result, err := s.cloud.hashLocal(r.Context(), body.RelPath, body.SourceSubdir)

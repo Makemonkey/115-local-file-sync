@@ -1,15 +1,14 @@
 from __future__ import annotations
 
 import asyncio
-import random
 import re
 import time
 import unicodedata
-from datetime import datetime, timedelta
 from pathlib import PurePosixPath
 from typing import Any
 
 from . import ai_assistant, notify
+from .access_budget import BudgetExceeded
 from .cloud115 import AuthRequired, CloudError, RateLimited
 from .db import Database, now
 from .health import AccountMonitor
@@ -51,10 +50,19 @@ class SyncService:
         self.compare_trigger = asyncio.Event()
         self.compare_busy = False
         self.compare_queued = False
+        self.compare_full = False
+        self._reconcile_followup = False
+        self._budget_resume = False
         self.compare_task_id: int | None = None
         self.compare_worker: asyncio.Task | None = None
         self._compare_progress: dict[str, Any] | None = None
         self._next_upload_at = 0.0
+        self._manual_upload = False
+        self._watch_version = 0
+        self._watch_ready = False
+        self._pending_changes = False
+        self._pending_full = True
+        self._debounce_until = 0.0
 
     async def start(self) -> None:
         if not self.worker or self.worker.done():
@@ -76,9 +84,10 @@ class SyncService:
         if self._cancel_tasks:
             await asyncio.gather(*self._cancel_tasks, return_exceptions=True)
 
-    async def request_compare(self) -> dict[str, Any]:
+    async def request_compare(self, *, full: bool = False) -> dict[str, Any]:
         if self.busy or self.compare_busy:
             self.compare_queued = True
+        self.compare_full = self.compare_full or full
         self.compare_trigger.set()
         return {"queued": self.compare_queued or self.busy}
 
@@ -108,6 +117,7 @@ class SyncService:
     async def start_now(self) -> None:
         self.paused = False
         self.stop_requested = False
+        self._manual_upload = True
         self.trigger.set()
 
     async def start_single(self, rel_path: str) -> dict[str, Any]:
@@ -145,6 +155,7 @@ class SyncService:
 
     async def resume(self) -> None:
         self.paused = False
+        self.trigger.set()
 
     async def stop(self) -> None:
         self.stop_requested = True
@@ -180,165 +191,152 @@ class SyncService:
                 if self.stop_requested:
                     continue
                 config = self.db.get_config()
-                schedule = config["schedule"]
-                manual = False
-                if self.trigger.is_set():
+                manual = self._manual_upload
+                self._manual_upload = False
+                if not manual and not config["schedule"].get("auto_upload", True):
                     self.trigger.clear()
-                    manual = True
-                if not schedule.get("enabled"):
-                    if not manual:
-                        await self.trigger.wait()
-                        continue
-                    while self.compare_busy:
-                        await asyncio.sleep(0.5)
-                    await self.run_cycle(manual=True)
+                    await self.trigger.wait()
                     continue
-                if not manual:
-                    allowed, wait_seconds = self._window_allowed(schedule)
-                    if not allowed:
-                        try:
-                            await asyncio.wait_for(self.trigger.wait(), timeout=max(1.0, min(wait_seconds, 3600.0)))
-                            self.trigger.clear()
-                            manual = True
-                        except asyncio.TimeoutError:
-                            continue
+                self.trigger.clear()
                 while self.compare_busy and not self.stop_requested:
+                    self.compare_queued = True
                     await asyncio.sleep(0.5)
                 if self.stop_requested:
                     continue
                 await self.run_cycle(manual=manual)
-                if self.stop_requested:
+                if self.stop_requested or manual:
                     continue
-                schedule = self.db.get_config()["schedule"]
-                if schedule.get("enabled"):
-                    allowed, _ = self._window_allowed(schedule)
-                    if allowed:
-                        try:
-                            await asyncio.wait_for(self.trigger.wait(), timeout=5.0)
-                            self.trigger.clear()
-                        except asyncio.TimeoutError:
-                            pass
+                config = self.db.get_config()
+                if not config["schedule"].get("auto_upload", True):
+                    continue
+                wait_seconds = self.monitor.budget.wait_seconds()
+                has_pending = bool(self.db.pending_job_count(normalize_target_path(config["storage"]["target_path"])))
+                if wait_seconds <= 0 and has_pending:
+                    wait_seconds = self._upload_wait_seconds(config["schedule"], config["limits"])
+                if wait_seconds > 0:
+                    try:
+                        await asyncio.wait_for(self.trigger.wait(), timeout=max(1.0, min(wait_seconds, 3600.0)))
+                    except asyncio.TimeoutError:
+                        pass
+                elif not has_pending:
+                    await self.trigger.wait()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 self.db.log("ERROR", f"同步调度器异常：{self.storage.sanitize(exc)}")
                 await asyncio.sleep(max(10, self.monitor.suggested_interval()))
 
+    def _full_scan_due(self, schedule: dict[str, Any]) -> bool:
+        hours = int(schedule.get("full_scan_hours", 24) or 0)
+        return hours > 0 and (self._last_full_scan_at <= 0 or time.time() - self._last_full_scan_at >= hours * 3600)
+
+    async def _watch_notice(self, timeout: float) -> dict[str, Any] | None:
+        timeout = max(0.1, timeout)
+        watch_task = asyncio.create_task(self.storage.watch(after_version=self._watch_version, timeout=25))
+        trigger_task = asyncio.create_task(self.compare_trigger.wait())
+        try:
+            done, _ = await asyncio.wait({watch_task, trigger_task}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+            if watch_task in done:
+                return watch_task.result()
+            return None
+        finally:
+            for task in (watch_task, trigger_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(watch_task, trigger_task, return_exceptions=True)
+
+    async def _wait_for_compare_notice(self, timeout: float) -> None:
+        if self.db.get_config()["schedule"].get("watch_enabled", True):
+            await self._watch_notice(timeout)
+        else:
+            try:
+                await asyncio.wait_for(self.compare_trigger.wait(), timeout=timeout)
+            except asyncio.TimeoutError:
+                pass
+
     async def _compare_loop(self) -> None:
         while True:
             try:
                 config = self.db.get_config()
                 schedule = config["schedule"]
-                manual = False
-                if self.compare_trigger.is_set():
+                manual = self.compare_trigger.is_set()
+                if manual:
                     self.compare_trigger.clear()
-                    manual = True
-                if not manual:
-                    if not schedule.get("compare_enabled"):
-                        await self.compare_trigger.wait()
-                        continue
-                    allowed, wait_seconds = self._compare_window_allowed(schedule)
-                    if not allowed:
-                        try:
-                            await asyncio.wait_for(
-                                self.compare_trigger.wait(),
-                                timeout=max(1.0, min(wait_seconds, 3600.0)),
-                            )
-                        except asyncio.TimeoutError:
-                            pass
-                        continue
+                    self.compare_full = self.compare_full or self.compare_queued
+                if self.compare_full:
+                    self._pending_full = True
                 while self.busy:
                     self.compare_queued = True
                     await asyncio.sleep(0.5)
                 self.compare_queued = False
-                await self.run_compare(manual=manual)
-                if self.compare_trigger.is_set():
+                if not manual:
+                    if self._full_scan_due(schedule):
+                        self._pending_full = True
+                    if schedule.get("watch_enabled", True):
+                        while not self._pending_full and not self.compare_queued:
+                            debounce = max(1, int(schedule.get("event_debounce_seconds", 3) or 3))
+                            timeout = 25.0
+                            if self._pending_changes:
+                                timeout = min(timeout, max(0.1, self._debounce_until - time.monotonic()))
+                            notice = await self._watch_notice(timeout)
+                            if self.compare_trigger.is_set():
+                                manual = True
+                                self.compare_trigger.clear()
+                                break
+                            if notice is not None:
+                                self._watch_version = max(self._watch_version, int(notice.get("version") or 0))
+                                self._watch_ready = bool(notice.get("watcher_ready"))
+                                if notice.get("full_required") or not self._watch_ready:
+                                    self._pending_full = True
+                                    break
+                                if notice.get("paths"):
+                                    self._pending_changes = True
+                                    self._debounce_until = time.monotonic() + max(1, int(schedule.get("event_debounce_seconds", 3) or 3))
+                            if self._pending_changes and time.monotonic() >= self._debounce_until:
+                                break
+                    elif not self._pending_full and not self._pending_changes and not self.compare_queued:
+                        hours = int(schedule.get("full_scan_hours", 24) or 0)
+                        wait_seconds = 86400.0 if hours <= 0 else max(1.0, min(3600.0, hours * 3600 - (time.time() - self._last_full_scan_at)))
+                        await self._wait_for_compare_notice(wait_seconds)
+                        continue
+                if self._watch_version <= 0 and schedule.get("watch_enabled", True):
+                    notice = await self._watch_notice(1.0)
+                    if notice is not None:
+                        self._watch_version = max(self._watch_version, int(notice.get("version") or 0))
+                        self._watch_ready = bool(notice.get("watcher_ready"))
+                        if notice.get("full_required") or not self._watch_ready:
+                            self._pending_full = True
+                    if self.compare_trigger.is_set():
+                        manual = True
+                        self.compare_trigger.clear()
+                full = bool(self._pending_full or self.compare_full)
+                compare_result = await self.run_compare(
+                    manual=manual, refresh_snapshot=full, _reconcile_pass=self._reconcile_followup,
+                )
+                if compare_result.get("error"):
+                    await self._wait_for_compare_notice(max(10, self.monitor.suggested_interval()))
                     continue
+                if compare_result.get("deferred") == "request_budget":
+                    await self._wait_for_compare_notice(max(1.0, min(float(compare_result.get("wait_seconds") or 1.0), 3600.0)))
+                    continue
+                self._pending_full = False
+                self._pending_changes = False
+                self.compare_full = False
+                self._reconcile_followup = False
                 schedule = self.db.get_config()["schedule"]
-                if schedule.get("compare_enabled"):
-                    allowed, _ = self._compare_window_allowed(schedule)
-                    if allowed:
-                        poll_seconds = max(5, int(schedule.get("scan_poll_seconds") or 30))
-                        try:
-                            await asyncio.wait_for(self.compare_trigger.wait(), timeout=float(poll_seconds))
-                        except asyncio.TimeoutError:
-                            pass
+                if schedule.get("auto_upload", True) and not self.busy:
+                    active_config = self.db.get_config()
+                    if self.db.pending_job_count(normalize_target_path(active_config["storage"]["target_path"])):
+                        await self.start_now()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 self.db.log("ERROR", f"比对调度器异常：{self.storage.sanitize(exc)}")
-                await asyncio.sleep(max(10, self.monitor.suggested_interval()))
-
-    @staticmethod
-    def _parse_clock(value: Any, fallback: tuple[int, int]) -> tuple[int, int]:
-        try:
-            hour_text, minute_text = str(value).split(":", 1)
-            hour, minute = int(hour_text), int(minute_text)
-            if 0 <= hour <= 23 and 0 <= minute <= 59:
-                return hour, minute
-        except (ValueError, AttributeError, TypeError):
-            pass
-        return fallback
-
-    @classmethod
-    def _window_allowed_for(cls, schedule: dict[str, Any], prefix: str = "", current: datetime | None = None) -> tuple[bool, float]:
-        if not schedule.get(prefix + "window_enabled"):
-            return True, 0.0
-        start_hour, start_minute = cls._parse_clock(schedule.get(prefix + "window_start"), (1, 0))
-        end_hour, end_minute = cls._parse_clock(schedule.get(prefix + "window_end"), (7, 0))
-        start_total = start_hour * 60 + start_minute
-        end_total = end_hour * 60 + end_minute
-        if start_total == end_total:
-            return True, 0.0
-        now = current or datetime.now().astimezone()
-        now_total = now.hour * 60 + now.minute + now.second / 60.0 + now.microsecond / 60000000.0
-        if start_total < end_total:
-            if start_total <= now_total < end_total:
-                return True, 0.0
-            wait_minutes = (start_total - now_total) if now_total < start_total else (24 * 60 - now_total + start_total)
-        else:
-            if now_total >= start_total or now_total < end_total:
-                return True, 0.0
-            wait_minutes = start_total - now_total
-        return False, max(1.0, wait_minutes * 60.0)
-
-    @classmethod
-    def _window_allowed(cls, schedule: dict[str, Any], current: datetime | None = None) -> tuple[bool, float]:
-        return cls._window_allowed_for(schedule, "", current)
-
-    @classmethod
-    def _compare_window_allowed(cls, schedule: dict[str, Any], current: datetime | None = None) -> tuple[bool, float]:
-        return cls._window_allowed_for(schedule, "compare_", current)
-
-    @classmethod
-    def _window_remaining_seconds(cls, schedule: dict[str, Any], current: datetime | None = None) -> float:
-        if not schedule.get("window_enabled"):
-            return 86400.0
-        allowed, _ = cls._window_allowed(schedule, current)
-        if not allowed:
-            return 0.0
-        start_hour, start_minute = cls._parse_clock(schedule.get("window_start"), (1, 0))
-        end_hour, end_minute = cls._parse_clock(schedule.get("window_end"), (7, 0))
-        start_total = start_hour * 60 + start_minute
-        end_total = end_hour * 60 + end_minute
-        if start_total == end_total:
-            return 86400.0
-        now = current or datetime.now().astimezone()
-        now_total = now.hour * 60 + now.minute + now.second / 60.0 + now.microsecond / 60000000.0
-        if start_total < end_total:
-            return max(1.0, (end_total - now_total) * 60.0)
-        if now_total >= start_total:
-            return max(1.0, (24 * 60 - now_total + end_total) * 60.0)
-        return max(1.0, (end_total - now_total) * 60.0)
+                await self._wait_for_compare_notice(max(10, self.monitor.suggested_interval()))
 
     @staticmethod
     def _upload_wait_seconds(schedule: dict[str, Any], limits: dict[str, Any]) -> float:
-        base = max(1.0, float(schedule.get("interval_minutes") or 60) * 60.0)
-        percent = max(0.0, min(1.0, float(schedule.get("jitter_percent") or 0) / 100.0))
-        low = base * (1.0 - percent)
-        high = base * (1.0 + percent)
-        delay = random.uniform(low, high)
-        return max(delay, float(limits.get("min_interval_seconds") or 0))
+        return max(1.0, float(limits.get("api_interval_seconds") or 0))
 
     def _select_files(self, local: list[dict[str, Any]], config: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
         filters = config["filters"]
@@ -391,7 +389,38 @@ class SyncService:
         files.sort(key=lambda item: item["rel_path"])
         return files
 
-    async def run_compare(self, *, manual: bool = False) -> dict[str, Any]:
+    @staticmethod
+    def _cloud_snapshot_scope(snapshot: dict[str, Any]) -> tuple[dict[str, tuple[int, str]], dict[str, str], set[str], dict[str, str]]:
+        files: dict[str, tuple[int, str]] = {}
+        file_ids: dict[str, str] = {}
+        directories: set[str] = set()
+        directory_ids: dict[str, str] = {}
+        def relative(raw_path: Any) -> str:
+            return normalize_path(str(raw_path or "").lstrip("/"))
+
+        for item in snapshot.get("files") or []:
+            if not isinstance(item, dict):
+                continue
+            rel = relative(item.get("path"))
+            if rel in {"", "."} or rel.startswith("/") or ".." in PurePosixPath(rel).parts:
+                continue
+            files[rel] = (int(item.get("size") or 0), str(item.get("sha1") or ""))
+            file_id = str(item.get("file_id") or item.get("id") or "")
+            if file_id:
+                file_ids[rel] = file_id
+        for item in snapshot.get("directories") or []:
+            if not isinstance(item, dict):
+                continue
+            rel = relative(item.get("path"))
+            if rel in {"", "."} or rel.startswith("/") or ".." in PurePosixPath(rel).parts:
+                continue
+            directories.add(rel)
+            folder_id = str(item.get("id") or "")
+            if folder_id:
+                directory_ids[rel] = folder_id
+        return files, file_ids, directories, directory_ids
+
+    async def run_compare(self, *, manual: bool = False, refresh_snapshot: bool = False, _reconcile_pass: bool = False) -> dict[str, Any]:
         if self.compare_busy:
             return {"changed": False, "plan_needed": False, "deferred": ""}
         config = self.db.get_config()
@@ -401,9 +430,13 @@ class SyncService:
         target_cid = config["storage"]["target_cid"]
         incremental_enabled = bool(config["storage"].get("incremental_enabled", True))
         full_scan_hours = int(schedule.get("full_scan_hours") or 0)
-        force_full = manual or not incremental_enabled or self._last_full_scan_at <= 0 or (
+        force_full = refresh_snapshot or not incremental_enabled or self._last_full_scan_at <= 0 or (
             full_scan_hours > 0 and time.time() - self._last_full_scan_at >= full_scan_hours * 3600
         )
+        wait_seconds = self.monitor.budget.wait_seconds()
+        if wait_seconds > 0:
+            self.db.log("INFO", f"目录比对等待统一请求预算释放，约 {int(wait_seconds)} 秒")
+            return {"changed": False, "plan_needed": False, "deferred": "request_budget", "wait_seconds": wait_seconds}
         pre_task_id: int | None = None
         if manual or force_full:
             pre_task_id = self.db.create_compare_task("full" if force_full else "incremental")
@@ -435,6 +468,16 @@ class SyncService:
                 self.compare_task_id = None
                 self._compare_progress = None
             return {"changed": False, "plan_needed": False, "deferred": "", "error": message}
+        except BudgetExceeded as exc:
+            self.db.log("INFO", f"目录比对等待统一请求预算释放，约 {int(exc.wait_seconds)} 秒")
+            if pre_task_id is not None:
+                self.db.update_compare_task(
+                    pre_task_id, status="failed", finished_at=now(), phase="预算等待", message=str(exc),
+                )
+                self.compare_busy = False
+                self.compare_task_id = None
+                self._compare_progress = None
+            return {"changed": False, "plan_needed": False, "deferred": "request_budget", "wait_seconds": exc.wait_seconds}
         except Exception as exc:
             message = self.storage.sanitize(exc)
             self.db.log("ERROR", f"目录比对失败：{message}")
@@ -457,6 +500,10 @@ class SyncService:
                     continue
                 scan_directories.add(rel)
         changed_files = self._normalize_scan_files(result.get("files"))
+        if not is_full and changed_files:
+            changed_files, filtered_count = self._select_files(changed_files, config)
+            if filtered_count:
+                self.db.log("INFO", f"同步规则过滤了 {filtered_count} 个本地变化，不访问云端")
         raw_deleted = result.get("deleted") if isinstance(result.get("deleted"), list) else []
         deleted_paths = [normalize_path(str(item)) for item in raw_deleted if str(item).strip()] if not is_full else []
         local_changed = False
@@ -543,47 +590,62 @@ class SyncService:
                 self.db.log("WARNING", f"目录比对延后：{deferred}")
                 compare_result["deferred"] = deferred
                 return compare_result
-            local = self.db.all_files()
-            snapshot = await self.storage.snapshot(target_path, max_directories=config["storage"]["max_cloud_folders"])
-            raw_files = snapshot.get("files")
-            raw_directories = snapshot.get("directories")
-            if not isinstance(raw_files, list) or not isinstance(raw_directories, list):
-                raise CloudError("storage 云端快照响应格式异常")
+            all_local = self.db.all_files()
+            incremental_scope = bool(not is_full and changed_files and config["storage"]["preserve_tree"])
+            local = all_local
             cloud_files: dict[str, tuple[int, str]] = {}
-            for item in raw_files:
-                if not isinstance(item, dict):
-                    continue
-                rel = normalize_path(str(item.get("path") or ""))
-                if rel in {"", "."}:
-                    continue
-                raw_path = str(item.get("path") or "").replace("\\", "/")
-                prefix = target_path.rstrip("/")
-                if prefix and (raw_path == prefix or raw_path.startswith(prefix + "/")):
-                    rel = raw_path[len(prefix):].lstrip("/")
-                elif target_path == "/":
-                    rel = raw_path.lstrip("/")
-                elif not raw_path.startswith("/") and raw_path.startswith(target_path.lstrip("/").rstrip("/") + "/"):
-                    rel = raw_path[len(target_path.lstrip("/").rstrip("/")) + 1:]
-                rel = normalize_path(rel)
-                if rel in {"", "."} or rel.startswith("/") or ".." in PurePosixPath(rel).parts:
-                    continue
-                cloud_files[rel] = (int(item.get("size") or 0), str(item.get("sha1") or ""))
+            cloud_ids: dict[str, str] = {}
             cloud_directories: set[str] = set()
-            for item in raw_directories:
-                if not isinstance(item, dict):
-                    continue
-                raw_path = str(item.get("path") or "").replace("\\", "/")
-                prefix = target_path.rstrip("/")
-                if prefix and (raw_path == prefix or raw_path.startswith(prefix + "/")):
-                    rel = raw_path[len(prefix):].lstrip("/")
-                elif target_path == "/":
-                    rel = raw_path.lstrip("/")
-                elif not raw_path.startswith("/") and raw_path.startswith(target_path.lstrip("/").rstrip("/") + "/"):
-                    rel = raw_path[len(target_path.lstrip("/").rstrip("/")) + 1:]
-                rel = normalize_path(rel)
-                if rel in {"", "."} or rel.startswith("/") or ".." in PurePosixPath(rel).parts:
-                    continue
-                cloud_directories.add(rel)
+            cloud_directory_ids: dict[str, str] = {}
+            if incremental_scope:
+                changed_rels = {item["rel_path"] for item in changed_files}
+                local = [item for item in all_local if item["rel_path"] in changed_rels]
+                parents = sorted({str(PurePosixPath(rel).parent) for rel in changed_rels})
+                for parent in parents:
+                    scope_path = join_target_path(target_path, parent)
+                    snapshot = await self.storage.snapshot(
+                        scope_path, max_directories=config["storage"]["max_cloud_folders"], use_cache=True,
+                    )
+                    scoped_files, scoped_ids, scoped_dirs, scoped_dir_ids = self._cloud_snapshot_scope(snapshot)
+                    prefix = "" if parent == "." else parent + "/"
+                    for rel, meta in scoped_files.items():
+                        full_rel = prefix + rel
+                        cloud_files[full_rel] = meta
+                        if rel in scoped_ids:
+                            cloud_ids[full_rel] = scoped_ids[rel]
+                    for rel in scoped_dirs:
+                        cloud_directories.add(prefix + rel)
+                        if rel in scoped_dir_ids:
+                            cloud_directory_ids[prefix + rel] = scoped_dir_ids[rel]
+                self.db.log("INFO", f"增量比对仅读取本地变化涉及的 {len(parents)} 个云端目录")
+            else:
+                snapshot = await self.storage.snapshot(
+                    target_path, max_directories=config["storage"]["max_cloud_folders"], use_cache=not refresh_snapshot,
+                )
+                raw_files = snapshot.get("files")
+                raw_directories = snapshot.get("directories")
+                if not isinstance(raw_files, list) or not isinstance(raw_directories, list):
+                    raise CloudError("storage 云端快照响应格式异常")
+                for item in raw_files:
+                    if not isinstance(item, dict):
+                        continue
+                    rel = normalize_path(str(item.get("path") or "").lstrip("/"))
+                    if rel in {"", "."} or ".." in PurePosixPath(rel).parts:
+                        continue
+                    cloud_files[rel] = (int(item.get("size") or 0), str(item.get("sha1") or ""))
+                    file_id = str(item.get("file_id") or item.get("id") or "")
+                    if file_id:
+                        cloud_ids[rel] = file_id
+                for item in raw_directories:
+                    if not isinstance(item, dict):
+                        continue
+                    rel = normalize_path(str(item.get("path") or "").lstrip("/"))
+                    if rel in {"", "."} or ".." in PurePosixPath(rel).parts:
+                        continue
+                    cloud_directories.add(rel)
+                    folder_id = str(item.get("id") or "")
+                    if folder_id:
+                        cloud_directory_ids[rel] = folder_id
             local_directories = set(scan_directories)
             for item in local:
                 for parent in PurePosixPath(item["rel_path"]).parents:
@@ -595,10 +657,17 @@ class SyncService:
                 "progress_total": len(local), "phase": "分析文件与目录差异",
             }
             self.db.update_compare_progress(task_id, 65, "分析文件与目录差异")
-            todo, skipped, conflicts, delete_paths, cloud_extra, duplicates = await self.plan(
+            todo, skipped, conflicts, delete_paths, cloud_extra, duplicates, actions = await self.plan(
                 local, cloud_files, target_cid, target_path, task_id=task_id,
-                local_directories=local_directories, cloud_directories=cloud_directories,
+                local_directories=local_directories, cloud_directories=cloud_directories, cloud_ids=cloud_ids,
+                cloud_directory_ids=cloud_directory_ids, incremental_scope=incremental_scope,
             )
+            reconciled = reconcile_failed = 0
+            if actions and not config["advanced"]["dry_run"] and schedule.get("auto_reconcile", True):
+                reconciled, reconcile_failed = await self._apply_reconcile_actions(
+                    actions, target_cid, target_path, task_id=task_id, reconcile_pass=_reconcile_pass,
+                )
+            compare_result.update({"reconciled": reconciled, "reconcile_failed": reconcile_failed})
             self._compare_progress = {
                 "task_id": task_id, "progress": 95.0, "progress_done": len(local),
                 "progress_total": len(local), "phase": "整理比对结果",
@@ -613,9 +682,13 @@ class SyncService:
                         "UPDATE compare_items SET status='deleted_cloud',detail=?,updated_at=? WHERE status='cloud_extra'",
                         ("已删除云端多余文件", now()),
                     )
-            message = f"{mode_label}与云端比对完成：本地 {len(local)} 个，云端 {len(cloud_files)} 个，待上传 {todo}，已存在或过滤 {skipped}，冲突 {conflicts}"
+            message = f"{mode_label}与云端比对完成：本地 {scanned_count} 个，本次核对 {len(local)} 个，待上传 {todo}，已存在或过滤 {skipped}，冲突 {conflicts}"
             if duplicates:
                 message += f"（其中跨目录/改名识别 {duplicates} 个）"
+            if reconciled:
+                message += f"，已整理云端路径 {reconciled} 个，将自动重新比对"
+            if reconcile_failed:
+                message += f"，云端路径整理失败 {reconcile_failed} 个（已阻止重复上传）"
             if cloud_extra:
                 if config["policies"]["remote_delete"] and delete_paths:
                     if config["advanced"]["dry_run"]:
@@ -637,6 +710,8 @@ class SyncService:
                 "changed": True,
                 "plan_needed": True,
                 "jobs": self.db.next_jobs(target_path),
+                "reconciled": reconciled,
+                "reconcile_failed": reconcile_failed,
                 "scanned": len(local),
                 "cloud_count": len(cloud_files),
                 "todo": todo,
@@ -644,6 +719,10 @@ class SyncService:
                 "conflicts": conflicts,
                 "full_scan": is_full,
             })
+            if reconciled:
+                self.compare_trigger.set()
+                self.compare_full = True
+                self._reconcile_followup = True
             return compare_result
         except asyncio.CancelledError:
             self.db.update_compare_task(task_id, status="cancelled", finished_at=now(), message="服务停止")
@@ -673,12 +752,61 @@ class SyncService:
             self.compare_task_id = None
             self._compare_progress = None
 
+    async def _apply_reconcile_actions(
+        self, actions: list[dict[str, Any]], target_cid: str, target_path: str,
+        *, task_id: int | None = None, reconcile_pass: bool = False,
+    ) -> tuple[int, int]:
+        applied = failed = 0
+        for index, action in enumerate(actions, 1):
+            self._check_control()
+            phase = "整理云端文件路径"
+            if task_id is not None:
+                progress = 95.0 + 4.0 * index / max(1, len(actions))
+                self._compare_progress = {
+                    "task_id": task_id, "progress": progress, "progress_done": index,
+                    "progress_total": len(actions), "phase": phase,
+                }
+                self.db.update_compare_progress(task_id, progress, phase, index, len(actions))
+            rel = action["local_rel"]
+            try:
+                if reconcile_pass:
+                    raise CloudError("重新比对后仍需整理，已停止自动操作")
+                await self.monitor.wait_ready()
+                target = join_target_path(target_path, action["target_rel"])
+                parent = str(PurePosixPath(target).parent)
+                await self.storage.ensure_directories([parent])
+                if action["action"] == "rename":
+                    await self.storage.rename_file(action["file_id"], target)
+                else:
+                    await self.storage.move_file(action["file_id"], target)
+                applied += 1
+                self.storage.invalidate_snapshot()
+                self.db.log("INFO", f"云端路径已整理：{action['cloud_rel']} → {action['target_rel']}（size+SHA1 一致）")
+            except (AuthRequired, RateLimited):
+                raise
+            except CloudError as exc:
+                failed += 1
+                reason = self.storage.sanitize(exc)
+                with self.db.transaction() as conn:
+                    conn.execute(
+                        "INSERT INTO jobs(rel_path,target_cid,target_path,state,size,action,method,last_error,created_at,updated_at) "
+                        "VALUES(?,?,?,'conflict',?,'','',?,?,?) ON CONFLICT(rel_path,target_cid) DO UPDATE SET "
+                        "target_path=excluded.target_path,state='conflict',size=excluded.size,last_error=excluded.last_error,updated_at=excluded.updated_at",
+                        (rel, target_cid, target_path, action["size"], "云端路径整理失败，已阻止重复上传：" + reason, now(), now()),
+                    )
+                    conn.execute(
+                        "UPDATE compare_items SET status='conflict',detail=?,updated_at=? WHERE rel_path=? AND target_rel=?",
+                        ("云端路径整理失败：" + reason, now(), rel, action["target_rel"]),
+                    )
+                self.db.log("WARNING", f"云端路径整理失败：{action['cloud_rel']} → {action['target_rel']}：{reason}")
+        return applied, failed
+
     async def _match_cloud_duplicates(
         self,
         items: list[dict[str, Any]],
         cloud_files: dict[str, tuple[int, str]],
         exact_cloud: set[str],
-        config: dict[str, Any],
+        config: dict[str, Any], *, same_parent_only: bool = False,
     ) -> tuple[dict[str, tuple[str, str]], dict[str, int]]:
         matches: dict[str, tuple[str, str]] = {}
         stats = {"rule": 0, "ai": 0, "ai_skipped": 0, "ai_failed": 0}
@@ -686,41 +814,38 @@ class SyncService:
             return matches, stats
         cloud_by_size: dict[int, list[str]] = {}
         for cloud_rel, (size, _sha1) in cloud_files.items():
-            if cloud_rel in exact_cloud:
-                continue
-            cloud_by_size.setdefault(int(size), []).append(cloud_rel)
+            if cloud_rel not in exact_cloud:
+                cloud_by_size.setdefault(int(size), []).append(cloud_rel)
         for pool in cloud_by_size.values():
             pool.sort()
         used_cloud: set[str] = set()
         ai_groups: list[dict[str, Any]] = []
+
+        def confirmed(item: dict[str, Any], cloud_rel: str) -> bool:
+            cloud_size, cloud_sha1 = cloud_files[cloud_rel]
+            local_sha1 = str(item.get("sha1") or "")
+            return bool(
+                int(item["size"]) == cloud_size and local_sha1 and cloud_sha1
+                and local_sha1.upper() == cloud_sha1.upper()
+            )
+
         for item in sorted(items, key=lambda value: str(value.get("rel_path") or "")):
             rel = str(item["rel_path"])
             pool = [cloud_rel for cloud_rel in cloud_by_size.get(int(item["size"]), []) if cloud_rel not in used_cloud]
-            if not pool:
-                continue
-            local_name = PurePosixPath(rel).name
-            exact = [cloud_rel for cloud_rel in pool if PurePosixPath(cloud_rel).name == local_name]
-            picked = ""
-            kind = ""
-            if len(exact) == 1:
-                picked, kind = exact[0], "文件名与大小相同，仅目录不同"
-            else:
-                local_norm, local_ext = _normalized_stem_key(rel)
-                normalized: list[str] = []
-                if local_norm:
-                    for cloud_rel in pool:
-                        cloud_norm, cloud_ext = _normalized_stem_key(cloud_rel)
-                        if cloud_norm == local_norm and cloud_ext == local_ext:
-                            normalized.append(cloud_rel)
-                if len(normalized) == 1:
-                    picked, kind = normalized[0], "目录或文件名格式不同，大小相同"
-                else:
-                    candidates = exact if len(exact) > 1 else (normalized if len(normalized) > 1 else pool)
-                    ai_groups.append({"rel": rel, "size": int(item["size"]), "candidates": candidates[:8]})
-                    continue
-            used_cloud.add(picked)
-            matches[rel] = (picked, f"云端已有相同文件（{kind}）：{picked}")
-            stats["rule"] += 1
+            if same_parent_only:
+                pool = [cloud_rel for cloud_rel in pool if PurePosixPath(cloud_rel).parent == PurePosixPath(rel).parent]
+            content_matches = [cloud_rel for cloud_rel in pool if confirmed(item, cloud_rel)]
+            if len(content_matches) == 1:
+                cloud_rel = content_matches[0]
+                used_cloud.add(cloud_rel)
+                matches[rel] = (cloud_rel, f"云端已有相同文件（size+SHA1 一致）：{cloud_rel}")
+                stats["rule"] += 1
+            elif len(content_matches) > 1:
+                item["_duplicate_conflict"] = True
+                stats["ai_skipped"] += 1
+            elif pool:
+                # AI 只在本地规则无法确认时帮助寻找候选，最终仍须哈希验证。
+                ai_groups.append({"rel": rel, "size": int(item["size"]), "candidates": pool[:20]})
         ai_cfg = config.get("ai") or {}
         ai_ready = bool(
             ai_cfg.get("enabled")
@@ -756,10 +881,13 @@ class SyncService:
                             continue
                         cloud_rel = candidates[cloud_index]
                         rel = group["rel"]
-                        if rel in matches or cloud_rel in used_cloud:
+                        item = next((value for value in items if str(value.get("rel_path") or "") == rel), None)
+                        if rel in matches or cloud_rel in used_cloud or item is None:
+                            continue
+                        if not confirmed(item, cloud_rel):
                             continue
                         used_cloud.add(cloud_rel)
-                        matches[rel] = (cloud_rel, f"AI 识别云端已有相同文件：{cloud_rel}")
+                        matches[rel] = (cloud_rel, f"AI 找到候选且 size+SHA1 一致：{cloud_rel}")
                         stats["ai"] += 1
         if stats["rule"] or stats["ai"] or stats["ai_skipped"] or stats["ai_failed"]:
             summary = f"重复文件识别：规则匹配 {stats['rule']} 个"
@@ -776,11 +904,42 @@ class SyncService:
         self, local: list[dict[str, Any]], cloud_files: dict[str, tuple[int, str]],
         target_cid: str, target_path: str, *, task_id: int | None = None,
         local_directories: set[str] | None = None, cloud_directories: set[str] | None = None,
-    ) -> tuple[int, int, int, list[str], int, int]:
+        cloud_ids: dict[str, str] | None = None, cloud_directory_ids: dict[str, str] | None = None,
+        incremental_scope: bool = False,
+    ) -> tuple[int, int, int, list[str], int, int, list[dict[str, Any]]]:
         config = self.db.get_config()
         preserve = config["storage"]["preserve_tree"]
         overwrite_policy = config["policies"]["overwrite_policy"]
         selected, filtered_out = self._select_files(local, config)
+        cloud_ids = cloud_ids or {}
+        # 只有存在同大小云端候选（含同路径候选）时才按需补齐本地 SHA1；
+        # 没有候选的文件直接进入上传判断，避免对整盘大文件做无意义的全量哈希。
+        candidate_sizes = {int(size) for size, sha1 in cloud_files.values() if sha1}
+        for index, item in enumerate(selected, 1):
+            if task_id is not None:
+                progress = 60.0 + 5.0 * index / max(1, len(selected))
+                self._compare_progress = {"task_id": task_id, "progress": progress, "progress_done": index, "progress_total": len(selected), "phase": "计算本地 SHA1"}
+                self.db.update_compare_progress(task_id, progress, "计算本地 SHA1", index, len(selected))
+            if item.get("sha1"):
+                continue
+            cached = self.db.get_file_hash(item["rel_path"], item["size"], float(item.get("mtime") or 0))
+            if cached:
+                item["sha1"] = cached
+                continue
+            target_rel = item["rel_path"] if preserve else PurePosixPath(item["rel_path"]).name
+            cloud_meta = cloud_files.get(target_rel)
+            same_path_candidate = bool(cloud_meta and cloud_meta[1] and int(cloud_meta[0]) == int(item["size"]))
+            if not same_path_candidate and int(item["size"]) not in candidate_sizes:
+                continue
+            self._check_control()
+            try:
+                hashed = await self.storage.hash_file(item["rel_path"])
+                sha1 = str(hashed.get("sha1") or "")
+                if sha1 and int(hashed.get("size") or item["size"]) == item["size"]:
+                    item["sha1"] = sha1.upper()
+                    self.db.upsert_file_hash(item["rel_path"], sha1.upper())
+            except Exception as exc:
+                self.db.log("WARNING", f"本地 SHA1 计算失败：{item['rel_path']}：{self.storage.sanitize(exc)}")
         pending = skipped = conflicts = 0
         skipped += filtered_out
         target_owner: dict[str, str] = {}
@@ -794,11 +953,31 @@ class SyncService:
                     if parent_rel != ".":
                         local_directories.add(parent_rel)
         cloud_directories = set(cloud_directories or ())
+        cloud_directory_ids = cloud_directory_ids or {}
+        local_dir_files: dict[str, int] = {}
+        for item in local:
+            for parent in PurePosixPath(item["rel_path"]).parents:
+                parent_rel = parent.as_posix()
+                if parent_rel != ".":
+                    local_dir_files[parent_rel] = local_dir_files.get(parent_rel, 0) + 1
+        cloud_dir_files: dict[str, int] = {}
+        for cloud_rel in cloud_files:
+            for parent in PurePosixPath(cloud_rel).parents:
+                parent_rel = parent.as_posix()
+                if parent_rel != ".":
+                    cloud_dir_files[parent_rel] = cloud_dir_files.get(parent_rel, 0) + 1
+        cloud_dir_children: dict[str, int] = {}
+        for cloud_rel in cloud_directories:
+            for parent in PurePosixPath(cloud_rel).parents:
+                parent_rel = parent.as_posix()
+                if parent_rel != ".":
+                    cloud_dir_children[parent_rel] = cloud_dir_children.get(parent_rel, 0) + 1
         directory_rows = [
-            (rel, "local_only", "本地目录，云端不存在", timestamp)
+            (rel, "local_only", "本地有，云端没有", timestamp, 1, 0, "", local_dir_files.get(rel, 0), 0, 0)
             for rel in sorted(local_directories - cloud_directories)
         ] + [
-            (rel, "cloud_only", "云端目录，本地不存在", timestamp)
+            (rel, "cloud_only", "云端有，本地没有", timestamp, 0, 1,
+             cloud_directory_ids.get(rel, ""), 0, cloud_dir_files.get(rel, 0), cloud_dir_children.get(rel, 0))
             for rel in sorted(cloud_directories - local_directories)
         ]
         target_counts: dict[str, int] = {}
@@ -818,15 +997,53 @@ class SyncService:
             if any(parent.as_posix() in cloud_files for parent in PurePosixPath(target_rel).parents if parent.as_posix() != "."):
                 continue
             match_candidates.append(item)
-        matches, _match_stats = await self._match_cloud_duplicates(match_candidates, cloud_files, exact_cloud, config)
+        if incremental_scope:
+            for item in match_candidates:
+                target_rel = item["rel_path"]
+                if any(
+                    PurePosixPath(cloud_rel).parent == PurePosixPath(target_rel).parent
+                    and int(meta[0]) == int(item["size"]) and meta[1] and item.get("sha1")
+                    and meta[1].upper() == str(item["sha1"]).upper()
+                    for cloud_rel, meta in cloud_files.items()
+                ):
+                    item["_duplicate_conflict"] = True
+            matches = {}
+        else:
+            matches, _match_stats = await self._match_cloud_duplicates(match_candidates, cloud_files, exact_cloud, config)
         matched_cloud = {cloud_rel for cloud_rel, _detail in matches.values()}
+        actions: list[dict[str, Any]] = []
+        action_by_rel: dict[str, dict[str, Any]] = {}
+        for item in selected:
+            match = matches.get(item["rel_path"])
+            if not match:
+                continue
+            cloud_rel, _detail = match
+            target_rel = item["rel_path"] if preserve else PurePosixPath(item["rel_path"]).name
+            if cloud_rel == target_rel:
+                continue
+            file_id = cloud_ids.get(cloud_rel)
+            if not file_id:
+                continue
+            action = {
+                "local_rel": item["rel_path"], "target_rel": target_rel, "cloud_rel": cloud_rel,
+                "file_id": file_id, "size": item["size"], "sha1": item["sha1"],
+                "action": "move" if PurePosixPath(cloud_rel).parent != PurePosixPath(target_rel).parent and PurePosixPath(cloud_rel).name == PurePosixPath(target_rel).name else "rename",
+            }
+            actions.append(action)
+            action_by_rel[item["rel_path"]] = action
         with self.db.transaction() as conn:
-            conn.execute("DELETE FROM compare_items")
-            conn.execute("DELETE FROM compare_directories")
-            conn.executemany(
-                "INSERT INTO compare_directories(rel_path,status,detail,updated_at) VALUES(?,?,?,?)",
-                directory_rows,
-            )
+            if incremental_scope:
+                conn.executemany(
+                    "DELETE FROM compare_items WHERE rel_path=? AND target_rel=?",
+                    [(rel, rel if preserve else PurePosixPath(rel).name) for rel in selected_rels],
+                )
+            else:
+                conn.execute("DELETE FROM compare_items")
+                conn.execute("DELETE FROM compare_directories")
+                conn.executemany(
+                    "INSERT INTO compare_directories(rel_path,status,detail,updated_at,local_exists,cloud_exists,cloud_id,local_files,cloud_files,cloud_subdirs) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    directory_rows,
+                )
             stale_rows = conn.execute(
                 "SELECT id, rel_path FROM jobs WHERE target_cid=? AND target_path=? AND state IN ('pending','conflict')",
                 (target_cid, target_path),
@@ -863,6 +1080,11 @@ class SyncService:
                     conflict_reason = "多个本地文件映射到同一云端路径，已跳过"
                 elif any(parent.as_posix() in cloud_files for parent in PurePosixPath(target_rel).parents if parent.as_posix() != "."):
                     conflict_reason = "云端同名路径为文件，无法创建目录"
+                if item.get("_duplicate_conflict") and not conflict_reason:
+                    conflict_reason = (
+                        "增量比对发现同内容候选，需完整校准确认唯一匹配"
+                        if incremental_scope else "云端存在多个同内容副本，需人工确认"
+                    )
                 if target_rel not in target_owner or target_owner[target_rel] == rel:
                     target_owner[target_rel] = rel
                 changed_reason = ""
@@ -871,8 +1093,19 @@ class SyncService:
                     local_sha1 = str(item.get("sha1") or "")
                     if cloud_size != item["size"]:
                         changed_reason = "云端同名文件大小不同"
-                    elif cloud_sha1 and local_sha1 and cloud_sha1.upper() != local_sha1.upper():
+                    elif not local_sha1 or not cloud_sha1:
+                        changed_reason = "缺少本地或云端 SHA1，无法确认是否同一文件"
+                    elif cloud_sha1.upper() != local_sha1.upper():
                         changed_reason = "云端同名文件内容哈希不同"
+                    else:
+                        if done and done["state"] in {"pending", "failed", "conflict"}:
+                            conn.execute(
+                                "DELETE FROM jobs WHERE rel_path=? AND target_cid=? AND target_path=?",
+                                (rel, target_cid, target_path),
+                            )
+                        record_item(rel, target_rel, item["size"], "skipped", "size+SHA1 一致，跳过上传")
+                        skipped += 1
+                        continue
                 if changed_reason and overwrite_policy == "replace":
                     conn.execute(
                         "INSERT INTO jobs(rel_path,target_cid,target_path,state,size,action,method,last_error,created_at,updated_at) "
@@ -897,24 +1130,27 @@ class SyncService:
                 match = matches.get(rel)
                 if match and not conflict_reason:
                     _cloud_rel, detail = match
+                    action = action_by_rel.get(rel)
+                    if _cloud_rel != target_rel and action is None:
+                        reason = "云端缺少文件 ID，无法安全改名或移动"
+                        conn.execute(
+                            "INSERT INTO jobs(rel_path,target_cid,target_path,state,size,action,method,last_error,created_at,updated_at) "
+                            "VALUES(?,?,?,'conflict',?,'','',?,?,?) ON CONFLICT(rel_path,target_cid) DO UPDATE SET "
+                            "target_path=excluded.target_path,state='conflict',size=excluded.size,action='',method='',last_error=excluded.last_error,updated_at=excluded.updated_at",
+                            (rel, target_cid, target_path, item["size"], reason, now(), now()),
+                        )
+                        record_item(rel, target_rel, item["size"], "conflict", reason)
+                        conflicts += 1
+                        continue
+                    if action and config["advanced"]["dry_run"]:
+                        detail = "演练：计划将云端路径整理为本地路径（" + detail + "）"
                     if done and done["state"] in {"pending", "failed", "conflict"}:
                         conn.execute(
-                            "UPDATE jobs SET state='done',progress=100,action='',last_error='',updated_at=? "
-                            "WHERE rel_path=? AND target_cid=? AND target_path=?",
-                            (now(), rel, target_cid, target_path),
+                            "DELETE FROM jobs WHERE rel_path=? AND target_cid=? AND target_path=?",
+                            (rel, target_cid, target_path),
                         )
                     record_item(rel, target_rel, item["size"], "skipped", detail)
                     skipped += 1
-                    continue
-                if target_rel in cloud_files:
-                    skipped += 1
-                    if done and done["state"] in {"pending", "failed", "conflict"}:
-                        conn.execute(
-                            "UPDATE jobs SET state='done',progress=100,action='',last_error='',updated_at=? "
-                            "WHERE rel_path=? AND target_cid=? AND target_path=?",
-                            (now(), rel, target_cid, target_path),
-                        )
-                    record_item(rel, target_rel, item["size"], "skipped", "云端已存在")
                     continue
                 if done and done["state"] in {"pending", "uploading", "failed"}:
                     if done["state"] == "failed":
@@ -941,7 +1177,7 @@ class SyncService:
                 for item in local
             } | matched_cloud
             for cloud_rel in sorted(cloud_files):
-                if cloud_rel in protected:
+                if incremental_scope or cloud_rel in protected:
                     continue
                 cloud_extra += 1
                 if config["policies"]["remote_delete"]:
@@ -953,7 +1189,7 @@ class SyncService:
                     "INSERT INTO compare_items(rel_path,target_rel,size,status,detail,updated_at) VALUES(?,?,?,?,?,?)",
                     (cloud_rel, cloud_rel, int(cloud_files[cloud_rel][0]), "cloud_extra", detail, timestamp),
                 )
-        return pending, skipped, conflicts, delete_paths, cloud_extra, len(matches)
+        return pending, skipped, conflicts, delete_paths, cloud_extra, len(matches), actions
 
     async def ensure_directories(self, jobs: list[dict[str, Any]], target_path: str) -> None:
         if not self.db.get_config()["storage"]["preserve_tree"]:
@@ -1089,12 +1325,6 @@ class SyncService:
             max_day = int(limits.get("max_uploads_per_day") or 0)
             for job in jobs:
                 self._check_control()
-                if not manual and schedule.get("enabled") and schedule.get("window_enabled"):
-                    allowed, _ = self._window_allowed(schedule)
-                    if not allowed:
-                        message = "已离开运行时间窗，剩余任务等待下次开启"
-                        deferred = True
-                        break
                 if max_run and done >= max_run:
                     message = f"已达到单轮上传上限 {max_run}"
                     deferred = True
@@ -1103,17 +1333,15 @@ class SyncService:
                     message = f"已达到每日上传上限 {max_day}"
                     deferred = True
                     break
+                budget_wait = self.monitor.budget.wait_seconds()
+                if budget_wait > 0:
+                    message = f"已达到统一请求预算，约 {int(budget_wait)} 秒后继续上传"
+                    deferred = True
+                    break
                 if self._next_upload_at > 0 and not only_rel:
                     remaining_wait = self._next_upload_at - time.monotonic()
                     if remaining_wait > 0:
-                        if not manual and schedule.get("enabled") and schedule.get("window_enabled"):
-                            remaining_window = self._window_remaining_seconds(schedule)
-                            if remaining_window <= remaining_wait:
-                                message = "已到达运行时间窗末尾，剩余任务等待下次开启"
-                                deferred = True
-                                break
-                        minutes = max(1, int(round(remaining_wait / 60.0)))
-                        self.db.log("INFO", f"等待约 {minutes} 分钟后上传下一个文件（间隔 {schedule.get('interval_minutes')} 分钟，随机浮动 ±{schedule.get('jitter_percent')}%）")
+                        self.db.log("INFO", f"等待 {remaining_wait:.1f} 秒后上传下一个文件（遵守接口调用间隔）")
                         await self._wait(remaining_wait)
                     self._next_upload_at = 0
                 try:
@@ -1134,6 +1362,7 @@ class SyncService:
                         try:
                             await self.monitor.wait_ready()
                             await self.upload_job(job)
+                            self.storage.invalidate_snapshot()
                             success = True
                             done += 1
                             break
@@ -1162,6 +1391,10 @@ class SyncService:
             if run_id is not None:
                 self.db.update_run(run_id, status="cancelled", finished_at=now(), done=done, failed=failed, message="服务停止")
             raise
+        except BudgetExceeded as exc:
+            message = str(exc)
+            deferred = True
+            self.db.log("INFO", message)
         except (AuthRequired, RateLimited) as exc:
             failed += 1
             message = str(exc)

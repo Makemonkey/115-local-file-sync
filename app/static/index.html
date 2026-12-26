@@ -207,9 +207,9 @@ body.rail-collapsed .rail-fab{display:inline-flex}
           <div class="health-strip-item"><div class="health-strip-head"><svg class="icon icon-sm"><use href="#i-folder"/></svg>同步目标</div><div class="health-strip-value" id="stripTargetState">正在读取…</div></div>
         </div>
         <div class="panel section-gap compare-panel" id="comparePanel">
-          <div class="panel-head"><span class="panel-title">目录比对</span><span class="badge" id="compareRunBadge">空闲</span><span class="panel-sub">只核对差异并更新同步文件列表，不上传文件</span><span class="spacer"></span><button class="btn primary small" type="button" data-compare-start id="compareStartBtn"><svg class="icon"><use href="#i-refresh"/></svg>立即比对</button><button class="btn ghost small" type="button" data-view="jobs" data-jobs-tab="compare">查看比对结果<svg class="icon"><use href="#i-chevron"/></svg></button></div>
+          <div class="panel-head"><span class="panel-title">目录比对</span><span class="badge" id="compareRunBadge">空闲</span><span class="panel-sub">增量处理或完整校准；自动整理仅移动/改名文件</span><span class="spacer"></span><button class="btn primary small" type="button" data-compare-start id="compareStartBtn" title="提交增量处理：只处理本地变化"><svg class="icon"><use href="#i-refresh"/></svg>立即比对</button><button class="btn small" type="button" data-compare-full title="强制全量扫描并刷新云端快照"><svg class="icon"><use href="#i-refresh"/></svg>完整校准</button><button class="btn ghost small" type="button" data-view="jobs" data-jobs-tab="compare">查看比对结果<svg class="icon"><use href="#i-chevron"/></svg></button></div>
           <div class="panel-body">
-            <div class="run-desc" id="compareDescription">点击“立即比对”扫描本地文件并与 115 云端目录核对差异，完成后直接更新同步文件列表。</div>
+            <div class="run-desc" id="compareDescription">“立即比对”提交增量处理（body {}），只处理本地变化；“完整校准”提交 {full:true}，强制全量扫描并刷新云端快照。</div>
             <div class="metric-grid" aria-label="最近一次比对结果">
               <div class="metric-card"><div class="metric-label">最近比对</div><div class="metric-value" id="compareLastTime">—</div><div class="field-help" id="compareLastMode">尚未比对</div></div>
               <div class="metric-card"><div class="metric-label">本地文件</div><div class="metric-value" id="compareScanned">—</div><div class="field-help">符合过滤规则的本地文件</div></div>
@@ -218,7 +218,7 @@ body.rail-collapsed .rail-fab{display:inline-flex}
               <div class="metric-card"><div class="metric-label">已存在 / 过滤</div><div class="metric-value" id="compareSkipped">—</div><div class="field-help">云端已存在或未通过过滤</div></div>
               <div class="metric-card"><div class="metric-label">冲突</div><div class="metric-value" id="compareConflicts">—</div><div class="field-help">同名但内容不同且策略为跳过</div></div>
             </div>
-            <div class="notice" id="compareNotice"><svg class="icon"><use href="#i-info"/></svg><div>同步任务进行中时点击“立即比对”会自动等待同步完成；同步队列空闲时可直接比对，比对完成后直接更新同步文件列表，不会自动开始上传。</div></div>
+            <div class="notice" id="compareNotice"><svg class="icon"><use href="#i-info"/></svg><div>size+SHA1 同时一致才确认同一文件；AI 仅寻找候选，不可用时降级本地规则。候选不唯一或目标有歧义时暂停为冲突，不覆盖、不删除云端。当前仅自动整理文件 rename/move，目录改名尚未实现；同步进行中提交会等待同步完成。</div></div>
             <div class="task-progress" id="compareProgressWrap" hidden>
               <div class="progress-track" role="progressbar" aria-label="比对进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="compareProgressTrack"><div class="progress-bar" id="compareProgressBar"></div></div>
               <div class="progress-meta"><span id="compareProgressText">准备比对…</span><span id="compareProgressPercent">0%</span></div>
@@ -238,7 +238,7 @@ body.rail-collapsed .rail-fab{display:inline-flex}
               <button class="btn" type="button" data-sync="resume" id="resumeBtn"><svg class="icon"><use href="#i-play"/></svg>继续</button>
               <button class="btn danger" type="button" data-sync="stop" id="stopBtn"><svg class="icon"><use href="#i-stop"/></svg>停止任务</button>
             </div>
-            <div class="overview-summary"><button class="btn ghost small" type="button" data-view="jobs" data-jobs-tab="sync">查看同步任务<svg class="icon"><use href="#i-chevron"/></svg></button><button class="btn ghost small" type="button" data-view="config" data-config-section="section-sync-schedule">调整同步配置</button></div>
+            <div class="overview-summary"><button class="btn ghost small" type="button" data-view="jobs" data-jobs-tab="sync">查看同步任务<svg class="icon"><use href="#i-chevron"/></svg></button><button class="btn ghost small" type="button" data-view="config" data-config-section="section-compare-schedule">调整同步配置</button></div>
           </div>
           <div class="side-stack">
             <div class="panel"><div class="panel-head"><span class="panel-title">运行信息</span><span class="spacer"></span><svg class="icon dim"><use href="#i-clock"/></svg></div><div class="metric-list">
@@ -270,9 +270,9 @@ body.rail-collapsed .rail-fab{display:inline-flex}
         </div>
         <div id="jobs-compare" role="tabpanel" aria-labelledby="tab-jobs-compare" data-jobs-panel="compare">
           <div class="panel section-gap">
-            <div class="panel-head"><span class="panel-title">比对任务</span><span class="badge" id="compareJobsBadge">空闲</span><span class="panel-sub">只更新同步文件列表，不会上传文件</span><span class="spacer"></span><button class="btn primary small" type="button" data-compare-start><svg class="icon"><use href="#i-refresh"/></svg>立即比对</button></div>
+            <div class="panel-head"><span class="panel-title">比对任务</span><span class="badge" id="compareJobsBadge">空闲</span><span class="panel-sub">处理本地变化并更新同步文件列表，自动上传默认关闭</span><span class="spacer"></span><button class="btn primary small" type="button" data-compare-start title="提交增量处理：只处理本地变化"><svg class="icon"><use href="#i-refresh"/></svg>立即比对</button><button class="btn small" type="button" data-compare-full title="强制全量扫描并刷新云端快照"><svg class="icon"><use href="#i-refresh"/></svg>完整校准</button></div>
             <div class="panel-body">
-              <div class="run-desc" id="jobsCompareDescription">同步任务进行中时点击“立即比对”会自动排队等待；比对完成后直接更新同步文件列表。</div>
+              <div class="run-desc" id="jobsCompareDescription">“立即比对”为增量处理；“完整校准”强制全量扫描并刷新云端快照。同步进行中提交会排队等待，完成后更新同步文件列表。</div>
               <div class="task-progress" id="jobsCompareProgressWrap" hidden>
                 <div class="progress-track" role="progressbar" aria-label="比对进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="jobsCompareProgressTrack"><div class="progress-bar" id="jobsCompareProgressBar"></div></div>
                 <div class="progress-meta"><span id="jobsCompareProgressText">准备比对…</span><span id="jobsCompareProgressPercent">0%</span></div>
@@ -285,20 +285,20 @@ body.rail-collapsed .rail-fab{display:inline-flex}
                 <div class="metric-card"><div class="metric-label">已存在 / 过滤</div><div class="metric-value" id="jobsCompareSkipped">—</div><div class="field-help">云端已存在或未通过过滤</div></div>
                 <div class="metric-card"><div class="metric-label">冲突 / 云端多出</div><div class="metric-value" id="jobsCompareConflicts">—</div><div class="field-help">冲突数量 / 云端多余文件数量</div></div>
               </div>
-              <div class="notice" id="compareJobsNotice"><svg class="icon"><use href="#i-info"/></svg><div>比对只更新同步文件列表，不会自动开始上传。需要上传时，再到“同步任务”点击“开始同步”。</div></div>
+              <div class="notice" id="compareJobsNotice"><svg class="icon"><use href="#i-info"/></svg><div>自动整理以 size+SHA1 同时一致为基础，AI 仅找候选且不可用时降级本地规则；有歧义暂停为冲突，不覆盖、不删除云端。当前聚焦文件 rename/move，目录改名尚未实现。自动上传默认开启，关闭后只更新待上传队列，不自动消费队列；手动同步始终可用。</div></div>
             </div>
-          </div>
-          <div class="panel section-gap">
-            <div class="panel-head"><span class="panel-title">比对结果列表</span><span class="panel-sub" id="compareResultMeta">最近一次比对</span></div>
-            <div class="toolbar"><label for="compareStatusFilter">状态筛选</label><select id="compareStatusFilter"><option value="all">全部状态</option><option value="pending">待上传</option><option value="uploading">上传中</option><option value="done">已同步</option><option value="skipped">已存在</option><option value="conflict">冲突</option><option value="failed">失败</option><option value="cloud_extra">云端多出</option><option value="deleted_cloud">已删除云端多余</option></select><div class="search"><svg class="icon"><use href="#i-search"/></svg><input class="input" id="compareSearch" placeholder="搜索文件路径或说明" aria-label="搜索比对结果"></div></div>
-            <div class="table-wrap compare-table-wrap"><table><thead><tr><th scope="col">文件路径</th><th scope="col">状态</th><th scope="col">大小</th><th scope="col">说明</th><th scope="col">更新时间</th><th scope="col">操作</th></tr></thead><tbody id="compareBody"></tbody></table></div>
-            <div class="table-foot"><span id="compareCount" role="status">正在加载比对结果…</span><span class="right" id="compareResultSummary"></span></div>
           </div>
           <div class="panel section-gap directory-result-panel">
             <div class="panel-head"><span class="panel-title">目录差异结果</span><span class="panel-sub" id="directoryResultMeta">本地独有目录与云端独有目录</span></div>
-            <div class="toolbar"><label for="directoryStatusFilter">状态筛选</label><select id="directoryStatusFilter"><option value="all">全部状态</option><option value="local_only">本地独有</option><option value="cloud_only">云端独有</option></select><div class="search"><svg class="icon"><use href="#i-search"/></svg><input class="input" id="directorySearch" placeholder="搜索目录路径或说明" aria-label="搜索目录差异"></div></div>
-            <div class="table-wrap compare-table-wrap"><table><thead><tr><th scope="col">目录路径</th><th scope="col">状态</th><th scope="col">说明</th><th scope="col">更新时间</th></tr></thead><tbody id="directoryBody"></tbody></table></div>
+            <div class="toolbar"><label for="directoryStatusFilter">状态筛选</label><select id="directoryStatusFilter"><option value="all">全部状态</option><option value="local_only">本地独有</option><option value="cloud_only">云端独有</option></select><button class="btn small" type="button" id="directoryFixAllBtn"><svg class="icon"><use href="#i-folder"/></svg>一键补建缺失云端目录</button><div class="search"><svg class="icon"><use href="#i-search"/></svg><input class="input" id="directorySearch" placeholder="搜索目录路径或说明" aria-label="搜索目录差异"></div></div>
+            <div class="table-wrap compare-table-wrap"><table><thead><tr><th scope="col">目录路径</th><th scope="col">本地</th><th scope="col">云端</th><th scope="col">状态</th><th scope="col">说明</th><th scope="col">操作</th><th scope="col">更新时间</th></tr></thead><tbody id="directoryBody"></tbody></table></div>
             <div class="table-foot"><span id="directoryCount" role="status">正在加载目录差异…</span></div>
+          </div>
+          <div class="panel section-gap">
+            <div class="panel-head"><span class="panel-title">比对结果列表</span><span class="panel-sub" id="compareResultMeta">最近一次比对</span><span class="spacer"></span><button class="btn danger small" type="button" id="clearCompareResultsBtn"><svg class="icon"><use href="#i-trash"/></svg>全部删除</button></div>
+            <div class="toolbar"><label for="compareStatusFilter">状态筛选</label><select id="compareStatusFilter"><option value="all">全部状态</option><option value="pending">待上传</option><option value="uploading">上传中</option><option value="done">已同步</option><option value="skipped">已存在</option><option value="conflict">冲突</option><option value="failed">失败</option><option value="cloud_extra">云端多出</option><option value="deleted_cloud">已删除云端多余</option></select><div class="search"><svg class="icon"><use href="#i-search"/></svg><input class="input" id="compareSearch" placeholder="搜索文件路径或说明" aria-label="搜索比对结果"></div></div>
+            <div class="table-wrap compare-table-wrap"><table><thead><tr><th scope="col">文件路径</th><th scope="col">状态</th><th scope="col">大小</th><th scope="col">说明</th><th scope="col">更新时间</th><th scope="col">操作</th></tr></thead><tbody id="compareBody"></tbody></table></div>
+            <div class="table-foot"><span id="compareCount" role="status">正在加载比对结果…</span><span class="right" id="compareResultSummary"></span></div>
           </div>
           <div class="panel section-gap">
             <div class="panel-head"><span class="panel-title">比对任务记录</span><span class="panel-sub">最近的目录比对任务</span><span class="spacer"></span><button class="btn ghost small" type="button" id="refreshCompareBtn"><svg class="icon"><use href="#i-refresh"/></svg>刷新比对</button></div>
@@ -380,7 +380,7 @@ body.rail-collapsed .rail-fab{display:inline-flex}
       </section>
 
       <section class="view" id="view-config" hidden aria-labelledby="configTitle">
-        <div class="page-intro"><div class="intro-copy"><h1 id="configTitle">同步配置</h1><p>按分区管理同步目录、过滤规则、计划限速与账号风控。</p></div><div class="intro-actions"><button class="btn ghost" type="button" data-refresh="config"><svg class="icon"><use href="#i-refresh"/></svg>重新加载</button></div></div>
+        <div class="page-intro"><div class="intro-copy"><h1 id="configTitle">同步配置</h1><p>按分区管理同步目录、事件驱动、自动上传、过滤规则与账号风控。</p></div><div class="intro-actions"><button class="btn ghost" type="button" data-refresh="config"><svg class="icon"><use href="#i-refresh"/></svg>重新加载</button></div></div>
         <div class="notice config-intro"><svg class="icon"><use href="#i-info"/></svg><div>115 授权与 AppID 候选池在“账号与风控 → 115 授权”中维护；AI 助手、通知、服务监听与高级参数已移至“系统维护 → 系统设置”。</div></div>
         <div class="config-layout">
           <nav class="panel config-nav" aria-label="同步配置分区">
@@ -388,9 +388,8 @@ body.rail-collapsed .rail-fab{display:inline-flex}
             <button class="active" type="button" data-config-section="section-storage"><svg class="icon"><use href="#i-folder"/></svg>同步目录与目标</button>
             <button type="button" data-config-section="section-filters"><svg class="icon"><use href="#i-filter"/></svg>文件过滤与排除</button>
             <button type="button" data-config-section="section-policies"><svg class="icon"><use href="#i-shield"/></svg>覆盖与删除策略</button>
-            <button type="button" data-config-section="section-compare-schedule"><svg class="icon"><use href="#i-clock"/></svg>比对计划</button>
+            <button type="button" data-config-section="section-compare-schedule"><svg class="icon"><use href="#i-clock"/></svg>事件驱动与自动上传</button>
             <div class="config-nav-group">同步上传</div>
-            <button type="button" data-config-section="section-sync-schedule"><svg class="icon"><use href="#i-clock"/></svg>同步计划</button>
             <button type="button" data-config-section="section-limits"><svg class="icon"><use href="#i-upload"/></svg>上传与请求限制</button>
             <button type="button" data-config-section="section-health"><svg class="icon"><use href="#i-shield"/></svg>账号风控</button>
             <div class="config-nav-hint">AI 设置、通知与系统高级在“系统维护 → 系统设置”中。</div>
@@ -401,15 +400,14 @@ body.rail-collapsed .rail-fab{display:inline-flex}
                 <div class="target-summary"><svg class="icon"><use href="#i-drive"/></svg><div class="target-summary-main"><strong>本地同步目录</strong><code id="localSummaryText">正在读取…</code></div><button class="btn" type="button" id="browseLocalBtn"><svg class="icon"><use href="#i-folder"/></svg>选择本地目录</button></div>
                 <div class="target-summary"><svg class="icon"><use href="#i-cloud"/></svg><div class="target-summary-main"><strong>115 云端目标目录</strong><code id="targetSummaryText">正在读取…</code></div><button class="btn" type="button" id="browseTargetBtn"><svg class="icon"><use href="#i-folder"/></svg>按路径选择目录</button></div>
               </div>
-              <p class="field-help target-tip">本地挂载根目录为 storage 容器的 <code>/source</code>（只读），可在其中选择要同步的子目录。开启增量扫描后会监听本地文件的新增、修改和删除；定期全量扫描负责校准漏掉的变化，删除本地文件时会移出待上传队列，开启“删除云端多余文件”时同步删除云端副本。</p>
+              <p class="field-help target-tip">本地挂载根目录为 storage 容器的 <code>/source</code>（只读），可在其中选择要同步的子目录。开启本地监听后，在事件去抖时间内合并连续变化并处理文件新增、修改、删除与移动；监听不可用时回退全量扫描。本地删除默认不影响云端；旧版“删除云端多余文件”需单独显式开启，不属于自动整理。</p>
               <div class="form-grid" data-section="storage"></div>
             </div></section>
             <section class="panel config-section" id="section-filters"><div class="panel-head"><span class="section-index">02</span><span class="panel-title">文件过滤与排除</span><span class="panel-sub">比对前按扩展名、目录、大小与修改时间筛选</span></div><div class="panel-body"><div class="form-grid" data-section="filters"></div></div></section>
-            <section class="panel config-section" id="section-policies"><div class="panel-head"><span class="section-index">03</span><span class="panel-title">覆盖与删除策略</span><span class="panel-sub">比对发现同名差异或云端多出时的处理规则</span></div><div class="panel-body"><div class="notice"><svg class="icon"><use href="#i-shield"/></svg><div>这些规则归入目录比对：覆盖规则决定云端同名但大小或哈希不同时是跳过还是覆盖上传；删除规则默认关闭，开启后比对阶段会删除云端多出的文件。</div></div><div class="form-grid" data-section="policies"></div></div></section>
-            <section class="panel config-section" id="section-compare-schedule"><div class="panel-head"><span class="section-index">04</span><span class="panel-title">比对计划</span><span class="panel-sub">自动比对、增量检查与全量校准</span></div><div class="panel-body"><div class="notice"><svg class="icon"><use href="#i-info"/></svg><div>比对只扫描本地文件、读取云端目录并更新同步文件列表，不会上传文件。开启“启用自动比对”后按增量检查间隔自动发现本地变化；全量扫描用于定期校准。同步任务进行中点击“立即比对”会等待同步完成后再执行。</div></div><div class="form-grid" data-section="schedule" data-schedule-group="compare"></div></div></section>
-            <section class="panel config-section" id="section-sync-schedule"><div class="panel-head"><span class="section-index">05</span><span class="panel-title">同步计划</span><span class="panel-sub">自动同步、逐个上传间隔与同步时间窗</span></div><div class="panel-body"><div class="notice"><svg class="icon"><use href="#i-info"/></svg><div>同步只消费比对生成的待上传队列，不会自动重新比对；队列为空时请先执行目录比对。开启“启用自动同步”后只在同步时间窗内开始新的自动上传；手动“开始同步”不受时间窗限制，但仍遵守上传间隔、限流冷却和请求次数上限。</div></div><div class="form-grid" data-section="schedule" data-schedule-group="sync"></div></div></section>
-            <section class="panel config-section" id="section-limits"><div class="panel-head"><span class="section-index">06</span><span class="panel-title">上传与请求限制</span><span class="panel-sub">最小间隔、单轮/每日上传上限与重试</span></div><div class="panel-body"><div class="notice"><svg class="icon"><use href="#i-info"/></svg><div>上传采用逐个方式，每个文件完成后再按“上传间隔 ± 随机浮动”等待下一个；这里的下限与上限用于兜底控制速度，限流冷却和每小时/每天请求次数上限在“账号风控”中设置。</div></div><div class="form-grid" data-section="limits"></div></div></section>
-            <section class="panel config-section" id="section-health"><div class="panel-head"><span class="section-index">07</span><span class="panel-title">账号风控</span><span class="panel-sub">健康检查、请求次数上限与冷却</span></div><div class="panel-body"><div class="notice"><svg class="icon"><use href="#i-shield"/></svg><div>定期检测 115 账号与网络状态；遇到限流会暂停新上传并进入冷却，不会自动切换 AppID。请求次数上限和提醒线只用于控制同步速度。</div></div><div class="form-grid" data-section="health"></div></div></section>
+            <section class="panel config-section" id="section-policies"><div class="panel-head"><span class="section-index">03</span><span class="panel-title">覆盖与删除策略</span><span class="panel-sub">比对发现同名差异或云端多出时的处理规则</span></div><div class="panel-body"><div class="notice"><svg class="icon"><use href="#i-shield"/></svg><div>自动匹配与整理不会删除云端文件；有歧义时暂停为冲突，也不自动覆盖。以下为旧版独立策略：同名不同内容可跳过或覆盖，云端多余文件删除默认关闭，需显式开启后才会在对齐阶段执行。</div></div><div class="form-grid" data-section="policies"></div></div></section>
+            <section class="panel config-section" id="section-compare-schedule"><div class="panel-head"><span class="section-index">04</span><span class="panel-title">事件驱动与自动上传</span><span class="panel-sub">本地变化监听、自动整理、自动上传与定期完整校准</span></div><div class="panel-body"><div class="notice"><svg class="icon"><use href="#i-info"/></svg><div>同步由本地文件变化事件驱动。自动上传默认开启；关闭后仍会更新待上传队列，但不会自动消费，只能手动开始同步。按设定的完整校准间隔执行全量核对，默认每天一次；设为 0 可禁用定期校准，手动“完整校准”始终可用。size+SHA1 同时一致是确认同一文件的基础；候选不唯一或目标有歧义时暂停为冲突，不覆盖、不删除云端。</div></div><div class="form-grid" data-section="schedule" data-schedule-group="compare"></div></div></section>
+            <section class="panel config-section" id="section-limits"><div class="panel-head"><span class="section-index">05</span><span class="panel-title">上传与请求限制</span><span class="panel-sub">单轮/每日上传上限与重试</span></div><div class="panel-body"><div class="notice"><svg class="icon"><use href="#i-info"/></svg><div>上传采用逐个方式，单轮与每日上限用于兜底控制速度；限流冷却和每小时/每天请求次数上限在“账号风控”中设置。</div></div><div class="form-grid" data-section="limits"></div></div></section>
+            <section class="panel config-section" id="section-health"><div class="panel-head"><span class="section-index">06</span><span class="panel-title">账号风控</span><span class="panel-sub">健康检查、请求次数上限与冷却</span></div><div class="panel-body"><div class="notice"><svg class="icon"><use href="#i-shield"/></svg><div>定期检测 115 账号与网络状态；遇到限流会暂停新上传并进入冷却，不会自动切换 AppID。请求次数上限和提醒线只用于控制同步速度。</div></div><div class="form-grid" data-section="health"></div></div></section>
             <div class="save-bar"><span class="save-state" role="status">所有更改将在保存后生效</span><div class="right"><button class="btn ghost" type="button" id="resetConfigBtn"><svg class="icon"><use href="#i-refresh"/></svg>恢复默认</button><button class="btn primary" type="submit" id="saveConfigBtn"><svg class="icon"><use href="#i-check"/></svg>保存配置</button></div></div>
           </form>
         </div>
@@ -440,7 +438,7 @@ body.rail-collapsed .rail-fab{display:inline-flex}
         </div>
         <div id="system-settings" role="tabpanel" aria-labelledby="tab-system-settings" data-system-panel="settings" hidden>
           <form id="systemConfigForm" class="config-form" novalidate>
-            <section class="panel config-section" id="section-ai"><div class="panel-head"><span class="section-index">01</span><span class="panel-title">AI 助手</span><span class="panel-sub">OpenAI 兼容接口，可选</span></div><div class="panel-body"><div class="notice"><svg class="icon"><use href="#i-info"/></svg><div>AI 能力在 App 进程内运行，不挂载数据盘。未配置大模型时使用本地规则。关闭“分享日志”后，不会把日志发送给大模型。</div></div><div class="form-grid" data-section="ai"></div></div></section>
+            <section class="panel config-section" id="section-ai"><div class="panel-head"><span class="section-index">01</span><span class="panel-title">AI 助手</span><span class="panel-sub">OpenAI 兼容接口，可选</span></div><div class="panel-body"><div class="notice"><svg class="icon"><use href="#i-info"/></svg><div>AI 能力在 App 进程内运行，不挂载数据盘。AI 仅寻找本地与云端文件的匹配候选，size+SHA1 同时一致才是确认基础；AI 不可用时自动降级本地规则，不阻塞普通上传。关闭“分享日志”后，不会把日志发送给大模型。</div></div><div class="form-grid" data-section="ai"></div></div></section>
             <section class="panel config-section" id="section-notify"><div class="panel-head"><span class="section-index">02</span><span class="panel-title">通知</span><span class="panel-sub">Webhook 事件推送</span></div><div class="panel-body"><div class="notice"><svg class="icon"><use href="#i-info"/></svg><div>通知以 JSON POST 发送到 Webhook，可用于自建中转、Bark 桥接或企业微信/钉钉机器人代理。</div></div><div class="form-grid" data-section="notify"></div></div></section>
             <section class="panel config-section" id="section-advanced"><div class="panel-head"><span class="section-index">03</span><span class="panel-title">系统高级</span><span class="panel-sub">服务监听、分片、哈希与日志</span></div><div class="panel-body"><div class="notice"><svg class="icon"><use href="#i-info"/></svg><div>修改监听地址或端口后，需要重建并重启 App 容器才能生效；网页管理密码留空表示关闭密码保护，仅建议在可信内网使用。</div></div><div class="form-grid" data-section="server"></div><div class="form-divider">上传与日志</div><div class="form-grid" data-section="advanced"></div></div></section>
             <div class="save-bar"><span class="save-state" role="status">所有更改将在保存后生效</span><div class="right"><button class="btn ghost" type="button" id="systemResetConfigBtn"><svg class="icon"><use href="#i-refresh"/></svg>恢复默认</button><button class="btn primary" type="submit" id="systemSaveConfigBtn"><svg class="icon"><use href="#i-check"/></svg>保存配置</button></div></div>
@@ -454,7 +452,8 @@ body.rail-collapsed .rail-fab{display:inline-flex}
     <div class="rail-body">
       <div class="rail-section"><div class="rail-title"><svg class="icon icon-sm"><use href="#i-sync"/></svg>当前状态<span class="rail-meta" id="railStatusMeta"></span></div><div class="rail-status" id="railStatus"><div class="rail-empty">等待状态…</div></div></div>
       <div class="rail-section"><div class="rail-title"><svg class="icon icon-sm"><use href="#i-filter"/></svg>目录比对</div><div class="rail-actions">
-        <button class="btn primary small" type="button" data-compare-start><svg class="icon"><use href="#i-refresh"/></svg>立即比对</button>
+        <button class="btn primary small" type="button" data-compare-start title="提交增量处理：只处理本地变化"><svg class="icon"><use href="#i-refresh"/></svg>立即比对</button>
+        <button class="btn small" type="button" data-compare-full title="强制全量扫描并刷新云端快照"><svg class="icon"><use href="#i-refresh"/></svg>完整校准</button>
         <button class="btn small" type="button" data-view="jobs" data-jobs-tab="compare"><svg class="icon"><use href="#i-list"/></svg>比对结果</button>
       </div></div>
       <div class="rail-section"><div class="rail-title"><svg class="icon icon-sm"><use href="#i-spark"/></svg>同步上传</div><div class="rail-actions">
@@ -516,10 +515,10 @@ body.rail-collapsed .rail-fab{display:inline-flex}
   const LEVEL_LABELS = { DEBUG: '调试', INFO: '信息', WARNING: '警告', WARN: '警告', ERROR: '错误', FATAL: '致命' };
   const DEFAULT_CONFIG = {
     server: { host: '0.0.0.0', port: 8080, web_password: '' },
-    storage: { local_root: '/', target_path: '/', target_cid: '0', preserve_tree: true, cloud_page_size: 500, max_cloud_folders: 10000, incremental_enabled: true },
+    storage: { local_root: '/', target_path: '/', target_cid: '0', preserve_tree: true, cloud_page_size: 500, max_cloud_folders: 10000, incremental_enabled: true, snapshot_ttl_seconds: 300 },
     filters: { exclude_extensions: ['.tmp', '.partial', '.crdownload'], exclude_dir_keywords: ['@eaDir', '@SynoResource', '#recycle'], include_extensions: ['.mp4', '.mkv', '.avi', '.mov', '.wmv', '.flv', '.ts', '.m2ts', '.mts', '.rmvb', '.rm', '.webm', '.m4v', '.mpg', '.mpeg', '.vob', '.iso', '.3gp', '.f4v', '.asf', '.tp', '.trp'], include_paths: [], min_file_size_mb: 0, max_file_size_mb: 0, min_age_minutes: 0 },
     policies: { overwrite_policy: 'skip', remote_delete: false },
-    schedule: { compare_enabled: false, compare_window_enabled: false, compare_window_start: '00:00', compare_window_end: '23:59', scan_poll_seconds: 30, full_scan_hours: 24, enabled: false, interval_minutes: 60, jitter_percent: 30, window_enabled: false, window_start: '01:00', window_end: '07:00', mode: 'interval', daily_time: '03:30' },
+    schedule: { watch_enabled: true, auto_reconcile: true, auto_upload: true, full_scan_hours: 24, event_debounce_seconds: 3 },
     limits: { min_interval_seconds: 30, jitter_seconds: 30, max_uploads_per_run: 0, max_uploads_per_day: 0, retry_max: 3, request_timeout_seconds: 30, api_interval_seconds: 1 },
     auth: { client_id_pool: ['100195161', '100195159', '100195157'], poll_interval_seconds: 2 },
     advanced: { part_size_mb: 20, hash_chunk_mb: 8, stage_before_upload: false, dry_run: false, log_level: 'INFO' },
@@ -529,32 +528,29 @@ body.rail-collapsed .rail-fab{display:inline-flex}
   };
   const FIELD_META = {
     host: ['监听地址', 'text', '例如 0.0.0.0；保存后需重建容器'], port: ['监听端口', 'number', '1–65535；保存后需重建容器'], web_password: ['网页管理密码', 'password', '留空关闭密码，仅建议可信内网使用'],
-    local_root: ['本地同步目录', 'readonly', '相对于 storage 容器本地挂载根目录 /source；通过“选择本地目录”设置'], target_path: ['目标路径', 'readonly', '相对于 115 根目录；请通过“按路径选择目录”设置'], target_cid: ['目标目录 CID', 'readonly', '选中目录的 fid 作为配置 ID，根目录为 0'], preserve_tree: ['保留目录结构', 'boolean', '按本地相对路径创建云端目录'], cloud_page_size: ['云端分页大小', 'number', '每页读取的云端条目数，1–1000'], max_cloud_folders: ['云端目录上限', 'number', '最多可读取或创建的目录数量'], incremental_enabled: ['启用本地变更增量扫描', 'boolean', '只处理新增、修改、删除的文件；关闭后每次完整扫描本地目录（仍使用哈希缓存）'],
+    local_root: ['本地同步目录', 'readonly', '相对于 storage 容器本地挂载根目录 /source；通过“选择本地目录”设置'], target_path: ['目标路径', 'readonly', '相对于 115 根目录；请通过“按路径选择目录”设置'], target_cid: ['目标目录 CID', 'readonly', '选中目录的 fid 作为配置 ID，根目录为 0'], preserve_tree: ['保留目录结构', 'boolean', '按本地相对路径创建云端目录'], cloud_page_size: ['云端分页大小', 'number', '每页读取的云端条目数，1–1000'], max_cloud_folders: ['云端目录上限', 'number', '最多可读取或创建的目录数量'], incremental_enabled: ['启用本地变更增量扫描', 'boolean', '只处理新增、修改、删除的文件；关闭后每次完整扫描本地目录（仍使用哈希缓存）'], snapshot_ttl_seconds: ['云端快照缓存秒数', 'number', '云端目录快照的复用时间，0–86400 秒；0 表示不缓存，每次读取最新目录'],
     exclude_extensions: ['排除扩展名', 'array', '每行一个，保存时自动规范化为小写'], exclude_dir_keywords: ['排除目录关键字', 'array', '目录名包含任一关键字时跳过，每行一个'],
     include_extensions: ['仅同步扩展名', 'array', '只上传这些扩展名的文件；默认预设常见视频格式，可自行增删，留空表示不限制扩展名、同步所有文件'], include_paths: ['仅同步子目录', 'array', '本地相对路径前缀，留空同步整个根目录；每行一个'], min_file_size_mb: ['最小文件大小（MB）', 'number', '0 表示不限制'], max_file_size_mb: ['最大文件大小（MB）', 'number', '0 表示不限制'], min_age_minutes: ['最小文件年龄（分钟）', 'number', '文件修改后需等待的分钟数，0 表示不限制'],
     'policies.overwrite_policy': ['同名覆盖规则', 'select', 'skip：云端同名不同内容时记为冲突并跳过；replace：先删除云端旧文件再上传', [['skip', '跳过（skip）'], ['replace', '覆盖（replace）']]],
-    'policies.remote_delete': ['删除云端多余文件', 'boolean', '开启后，云端存在但本地已不存在的文件会在对齐阶段被删除；默认关闭'],
-    'schedule.mode': ['定时模式', 'select', 'interval：按间隔运行；daily：每天固定时间运行', [['interval', '按间隔（interval）'], ['daily', '每天固定时间（daily）']]],
-    'schedule.daily_time': ['每日运行时间', 'text', '格式 HH:MM，例如 03:30（daily 模式生效）'],
-    'schedule.compare_enabled': ['启用自动比对', 'boolean', '开启后按增量检查间隔自动发现本地变化并与云端比对；关闭后只能手动点击“立即比对”'],
-    'schedule.compare_window_enabled': ['启用比对时间窗', 'boolean', '只有比对时间窗内才会自动比对；手动“立即比对”不受时间窗限制'],
-    'schedule.compare_window_start': ['比对时间窗开始（HH:MM）', 'text', '例如 00:00，支持跨午夜，例如 22:00–06:00'],
-    'schedule.compare_window_end': ['比对时间窗结束（HH:MM）', 'text', '例如 23:59；开始和结束不能相同'],
-    enabled: ['启用自动同步', 'boolean', '开启后只在同步时间窗内消费待上传队列并逐个上传；关闭时只能手动开始'], interval_minutes: ['上传间隔（分钟）', 'number', '两个文件之间随机等待的基础时间；比对和更新队列不会占用这个间隔'], jitter_percent: ['随机浮动（±%）', 'number', '实际等待时间在基础间隔的上下浮动范围内随机，0 表示固定间隔'],
-    'schedule.window_enabled': ['启用同步时间窗', 'boolean', '只有同步时间窗内才会开始新的自动上传；手动点击“开始同步”不受时间窗限制'], 'schedule.window_start': ['同步时间窗开始（HH:MM）', 'text', '例如 01:00，支持跨午夜，例如 22:00–07:00'], 'schedule.window_end': ['同步时间窗结束（HH:MM）', 'text', '例如 07:00；开始和结束不能相同'], 'schedule.scan_poll_seconds': ['增量检查间隔（秒）', 'number', '开启自动比对后，每隔多少秒检查一次本地文件变化，建议 10–60 秒，5–3600'], 'schedule.full_scan_hours': ['全量扫描与云端校准间隔（小时）', 'number', '定期全量扫描本地并核对云端差异，校准漏掉的变化；0 表示只在启动或手动比对时全量扫描'],
-    min_interval_seconds: ['最小上传间隔下限（秒）', 'number', '实际等待时间不会短于这个值，作为安全下限'], jitter_seconds: ['上传间隔随机抖动（秒）', 'number', '旧版参数，已由“随机浮动（±%）”替代'], max_uploads_per_run: ['单次运行上传上限', 'number', '0 表示不限制；可用来限制一次连续运行最多上传多少个文件'], max_uploads_per_day: ['每日上传上限', 'number', '0 表示不限制'], retry_max: ['最大重试次数', 'number', '失败或冲突任务的自动重试次数'], request_timeout_seconds: ['请求超时（秒）', 'number', '单个 API 请求的超时时间，5–600'], api_interval_seconds: ['API 调用间隔（秒）', 'number', '云端接口调用之间的最小间隔'],
+    'policies.remote_delete': ['删除云端多余文件（旧版独立策略）', 'boolean', '默认关闭；仅显式开启后，旧版对齐阶段才会删除云端多余文件，不属于自动匹配/整理，也不是日常同步必需'],
+    'schedule.watch_enabled': ['启用本地文件变化监听', 'boolean', '默认开启；事件去抖后处理本地新增、修改、删除与文件移动，监听不可用时回退全量扫描'],
+    'schedule.auto_reconcile': ['启用自动整理', 'boolean', '默认开启；仅在 size+SHA1 一致且候选唯一、目标无冲突时整理云端文件路径，不自动删除云端文件'],
+    'schedule.auto_upload': ['启用自动上传', 'boolean', '默认开启；关闭后只更新待上传队列，不自动消费队列，只能手动开始同步'],
+    'schedule.full_scan_hours': ['每天完整校准间隔（小时）', 'number', '默认 24 小时，范围 0–720；0 表示禁用定期校准，手动“完整校准”始终可用'],
+    'schedule.event_debounce_seconds': ['事件去抖时间（秒）', 'number', '默认 3 秒，范围 1–60；合并短时间内的连续文件变化后统一处理'],
+    max_uploads_per_run: ['单次运行上传上限', 'number', '0 表示不限制；可用来限制一次连续运行最多上传多少个文件'], max_uploads_per_day: ['每日上传上限', 'number', '0 表示不限制'], retry_max: ['最大重试次数', 'number', '失败或冲突任务的自动重试次数'], request_timeout_seconds: ['请求超时（秒）', 'number', '单个 API 请求的超时时间，5–600'], api_interval_seconds: ['API 调用间隔（秒）', 'number', '云端接口调用之间的最小间隔'],
     client_id_pool: ['AppID 候选池', 'array', '每行一个数字 AppID，授权时可按顺序选择'], poll_interval_seconds: ['授权轮询间隔（秒）', 'number', '设备授权状态检查间隔，1–30'],
     part_size_mb: ['分片大小（MB）', 'number', '上传分片大小，1–5120'], hash_chunk_mb: ['哈希分块大小（MB）', 'number', '文件哈希计算分块，1–128'], stage_before_upload: ['上传前暂存', 'boolean', '通过 rclone 把源文件复制到临时目录后再上传，适合挂载读取不稳定的场景'], dry_run: ['演练模式', 'boolean', '仅模拟同步流程，不执行实际上传'], log_level: ['日志级别', 'select', '控制运行日志输出详细程度', [['DEBUG', 'DEBUG'], ['INFO', 'INFO'], ['WARNING', 'WARNING'], ['ERROR', 'ERROR']]],
     'notify.enabled': ['启用通知', 'boolean', '同步结束、授权失效或进入冷却时向 Webhook 推送消息'], 'notify.webhook_url': ['Webhook 地址', 'text', '接收 JSON POST 的 HTTP(S) 地址'], 'notify.on_success': ['同步完成时通知', 'boolean', '同步运行成功结束时推送'], 'notify.on_failure': ['同步失败时通知', 'boolean', '同步失败或异常结束时推送'], 'notify.on_auth_expired': ['授权失效时通知', 'boolean', '检测到 115 授权失效时推送'], 'notify.on_cooldown': ['进入冷却时通知', 'boolean', '触发限流并进入冷却时推送'],
     'health.enabled': ['启用周期检测', 'boolean', '关闭后仍会检测限流并进入冷却'], 'health.network_check_seconds': ['网络检测间隔（秒）', 'number', '默认 30 秒，最小 5 秒'], 'health.network_fail_threshold': ['断网判定次数', 'number', '连续失败达到此次数后暂停新上传'], 'health.account_check_minutes': ['账号检测间隔（分钟）', 'number', '默认每 10 分钟检查一次账号状态'], 'health.probe_timeout_seconds': ['账号检测超时（秒）', 'number', '5–120 秒'], 'health.cooldown_minutes': ['基础冷却时间（分钟）', 'number', '第一次遇到限流后的等待时间，之后逐次加倍'], 'health.max_cooldown_minutes': ['最长冷却时间（分钟）', 'number', '冷却时间上限，不能小于基础冷却时间'], 'health.request_budget_per_hour': ['每小时请求次数上限', 'number', '用来限制每小时的请求总量，控制同步速度'], 'health.request_budget_per_day': ['每天请求次数上限', 'number', '用来限制一天的请求总量，不能小于每小时上限'], 'health.budget_warning_percent': ['提醒线（%）', 'number', '请求次数达到上限的该比例时提示放慢速度'],
-    'ai.enabled': ['启用大模型', 'boolean', '关闭时仍可使用本地规则分析'], 'ai.compare_match': ['比对时启用 AI 识别', 'boolean', '启用大模型并填写完整配置后，比对阶段用 AI 判断云端不同目录或命名的同名内容文件；会向 AI 发送相对路径与文件名'], 'ai.base_url': ['OpenAI 兼容 Base URL', 'text', '例如 https://api.example.com/v1'], 'ai.model': ['模型名称', 'text', '例如 gpt-4o-mini'], 'ai.api_key': ['API Key', 'password', '已保存时显示 ********，留空不会清除原 Key'], 'ai.timeout_seconds': ['请求超时（秒）', 'number', '1–600 秒'], 'ai.max_log_lines': ['附带日志条数', 'number', '0–1000 条'], 'ai.share_logs': ['允许分享日志给 AI', 'boolean', '关闭后大模型不会收到日志内容']
+    'ai.enabled': ['启用大模型', 'boolean', '关闭时仍可使用本地规则分析'], 'ai.compare_match': ['比对时启用 AI 候选识别', 'boolean', 'AI 仅负责寻找可能对应的云端候选，不决定是否同一文件；size+SHA1 一致才是确认基础，AI 不可用时自动降级为本地规则'], 'ai.base_url': ['OpenAI 兼容 Base URL', 'text', '例如 https://api.example.com/v1'], 'ai.model': ['模型名称', 'text', '例如 gpt-4o-mini'], 'ai.api_key': ['API Key', 'password', '已保存时显示 ********，留空不会清除原 Key'], 'ai.timeout_seconds': ['请求超时（秒）', 'number', '1–600 秒'], 'ai.max_log_lines': ['附带日志条数', 'number', '0–1000 条'], 'ai.share_logs': ['允许分享日志给 AI', 'boolean', '关闭后大模型不会收到日志内容']
   };
   const state = {
     view: 'overview', token: '', health: null, stats: null, config: structuredClone(DEFAULT_CONFIG), jobs: [], logs: [], account: null, budget: null, system: null, aiStatus: null, aiBusy: false,
     auth: null, device: null, directory: null, selectedDirectory: { path: '/', fid: '0', name: '根目录' }, connected: false,
     local: null, selectedLocal: { path: '/', mount: '/source' },
     jobsTab: 'compare', compareTasks: [], compareTasksInFlight: false, compareResult: null, compareResultInFlight: false,
-    configDirty: false, confirmCallback: null, authRefreshInFlight: false, pollingStarted: false, overviewInFlight: false, accountInFlight: false, budgetInFlight: false, systemInFlight: false, directoryInFlight: false, localDirectoryInFlight: false
+    configDirty: false, confirmCallback: null, authRefreshInFlight: false, deviceStatusInFlight: false, pollingStarted: false, overviewInFlight: false, accountInFlight: false, budgetInFlight: false, systemInFlight: false, directoryInFlight: false, localDirectoryInFlight: false
   };
 
   function readToken() {
@@ -758,7 +754,7 @@ body.rail-collapsed .rail-fab{display:inline-flex}
       if ((state.view === 'system' && activeSystemTab() === 'logs') || railOpen) loadLogs();
       if (state.view === 'account' && activeAccountTab() === 'budget') loadBudget();
     }, 3000);
-    setInterval(() => { if (!$('#appShell').hidden && state.view === 'account' && activeAccountTab() === 'auth') loadAuth(); }, 2000);
+    setInterval(() => { if (!$('#appShell').hidden && state.view === 'account' && activeAccountTab() === 'auth') loadDeviceStatus(); }, 2000);
     setInterval(() => { if (!$('#appShell').hidden) loadAiStatus(); }, 15000);
     setInterval(() => { if (!$('#appShell').hidden) { loadAccount(); loadBudget(); } }, 15000);
     setInterval(() => { if (!$('#appShell').hidden && state.view === 'system' && activeSystemTab() === 'status') loadSystem(); }, 30000);
@@ -977,7 +973,7 @@ body.rail-collapsed .rail-fab{display:inline-flex}
     const hasTask = Boolean(t.id);
     const badgeText = running ? '正在比对' : queued ? '等待同步完成' : hasTask ? compareStatusLabel(t) : '空闲';
     const tone = running ? 'info' : queued ? 'warn' : hasTask ? compareStatusTone(t.status) : '';
-    const active = running ? '正在扫描本地文件并核对 115 云端目录，只更新同步文件列表，不会上传文件。' : queued ? '同步任务进行中，比对已排队，将在同步完成后自动开始。' : '';
+    const active = running ? '正在处理本地变化并核对 115 云端目录；确认一致后整理文件路径并更新同步文件列表，自动上传按当前开关处理队列。' : queued ? '同步任务进行中，处理已排队，将在同步完成后自动开始。' : '';
     return {
       badgeText, tone, active, hasTask,
       lastTime: hasTask ? formatTime(t.finished_at || t.started_at) : '—',
@@ -988,7 +984,7 @@ body.rail-collapsed .rail-fab{display:inline-flex}
       skipped: hasTask ? formatNumber(numberOr(t.skipped)) : '—',
       conflicts: hasTask ? formatNumber(numberOr(t.conflicts)) : '—',
       extra: hasTask ? formatNumber(numberOr(t.delete_cloud)) : '—',
-      message: hasTask ? textOr(t.message, compareStatusLabel(t)) : '点击“立即比对”扫描本地文件并与 115 云端目录核对差异，完成后直接更新同步文件列表。'
+      message: hasTask ? textOr(t.message, compareStatusLabel(t)) : '“立即比对”提交增量处理（body {}）；“完整校准”提交 {full:true}，强制全量扫描并刷新云端快照。'
     };
   }
   function renderCompareOverview(stats) {
@@ -1008,7 +1004,7 @@ body.rail-collapsed .rail-fab{display:inline-flex}
     const conflicts = $('#compareConflicts'); if (conflicts) conflicts.textContent = info.conflicts;
     const notice = $('#compareNotice'); if (notice) {
       const copy = notice.querySelector('div');
-      if (copy) copy.textContent = queued ? '同步任务正在运行，比对已排队；同步完成后会自动开始比对，并直接更新同步文件列表。' : '同步任务进行中时点击“立即比对”会自动等待同步完成；同步队列空闲时可直接比对，比对完成后直接更新同步文件列表，不会自动开始上传。';
+      if (copy) copy.textContent = (queued ? '同步任务正在运行，处理已排队；同步完成后会自动开始。' : '') + 'size+SHA1 同时一致才确认同一文件；AI 仅寻找候选，不可用时降级本地规则。有歧义暂停为冲突，不覆盖、不删除云端。当前仅自动整理文件 rename/move，目录改名尚未实现；关闭自动上传后只更新队列，不自动消费。';
     }
   }
   function renderCompareJobsSummary(task, running, queued) {
@@ -1138,13 +1134,17 @@ body.rail-collapsed .rail-fab{display:inline-flex}
     addRow('今日已上传', formatNumber(numberOr(stats.uploaded_today)) + ' 个文件', '', '今天成功上传的文件数量');
     const schedule = safeObject(state.config?.schedule);
     const storageCfg = safeObject(state.config?.storage);
-    addRow('自动比对', schedule.compare_enabled ? '已开启' : '未开启（仅手动）', schedule.compare_enabled ? 'good' : '', '是否按比对计划自动发现本地变化并核对云端');
-    addRow('自动同步', schedule.enabled ? '已开启' : '未开启（仅手动）', schedule.enabled ? 'good' : '', '是否按同步计划自动消费待上传队列');
-    addRow('上传节奏', '每 ' + numberOr(schedule.interval_minutes, 60) + ' 分钟 ±' + numberOr(schedule.jitter_percent, 30) + '%', '', '每个文件完成后的随机等待时间');
-    addRow('同步时间窗', schedule.window_enabled ? textOr(schedule.window_start, '01:00') + '–' + textOr(schedule.window_end, '07:00') : '全天允许', schedule.window_enabled ? 'good' : '', schedule.window_enabled ? '只有该时间段内才会开始新的自动上传' : '不限制自动上传时间');
-    addRow('比对时间窗', schedule.compare_window_enabled ? textOr(schedule.compare_window_start, '00:00') + '–' + textOr(schedule.compare_window_end, '23:59') : '全天允许', schedule.compare_window_enabled ? 'good' : '', schedule.compare_window_enabled ? '只有该时间段内才会自动比对' : '不限制自动比对时间');
+    const watchEnabled = schedule.watch_enabled ?? true;
+    const autoReconcile = schedule.auto_reconcile ?? true;
+    const autoUpload = schedule.auto_upload ?? true;
+    addRow('本地监听', watchEnabled ? '已开启 · 去抖 ' + numberOr(schedule.event_debounce_seconds, 3) + ' 秒' : '未开启', watchEnabled ? 'good' : '', '事件去抖后处理本地新增、修改、删除与文件移动；监听不可用时回退全量扫描');
+    addRow('自动整理', autoReconcile ? '已开启' : '未开启', autoReconcile ? 'good' : '', 'size+SHA1 一致且候选唯一、目标无冲突时整理云端文件路径；有歧义暂停为冲突');
+    addRow('自动上传', autoUpload ? '已开启' : '未开启（仅更新队列）', autoUpload ? 'good' : '', autoUpload ? '有待上传任务时自动消费队列，并遵守限流与请求预算' : '仍会更新待上传队列，但不会自动消费，只能手动开始同步');
+    addRow('云端快照缓存', numberOr(storageCfg.snapshot_ttl_seconds, 300) + ' 秒', '', '复用云端目录快照的 TTL；0 表示不缓存，完整校准会强制刷新');
     const fullScanHours = numberOr(schedule.full_scan_hours, 24);
-    addRow('扫描方式', storageCfg.incremental_enabled !== false ? '增量监听' + (fullScanHours > 0 ? ' + 每 ' + fullScanHours + ' 小时全量校准' : '') : '全量扫描（哈希缓存）', '', '本地文件新增、修改、删除会被增量扫描处理，全量扫描负责兜底校准');
+    addRow('定期完整校准', fullScanHours > 0 ? '每 ' + fullScanHours + ' 小时' : '已禁用', fullScanHours > 0 ? 'good' : '', fullScanHours > 0 ? '默认每天一次全量扫描并核对云端差异，校准漏掉的变化' : '禁用定期完整校准，手动“完整校准”始终可用');
+    addRow('手动完整校准', '始终可用', '', '点击右侧“完整校准”可强制全量扫描并刷新云端快照');
+    addRow('扫描方式', storageCfg.incremental_enabled !== false ? '事件驱动' + (fullScanHours > 0 ? ' + 定期完整校准' : '') : '全量扫描（哈希缓存）', '', '本地文件变化由事件驱动处理，定期完整校准负责兜底核对');
     addRow('同步目标', textOr(storageCfg.target_path, '/') + '（CID ' + textOr(storageCfg.target_cid, '0') + '）', '', '云端 115 目标目录');
     host.replaceChildren(...rows);
   }
@@ -1292,14 +1292,13 @@ body.rail-collapsed .rail-fab{display:inline-flex}
   }
   function compareItemState(item) {
     const jobState = String(item.job_state || '');
-    if (jobState) return jobState;
     const compareState = String(item.compare_status || '');
     if (compareState === 'skipped') return 'skipped';
-    if (compareState === 'pending') return 'pending';
-    if (compareState === 'conflict') return 'conflict';
-    if (compareState === 'cloud_extra') return 'cloud_extra';
-    if (compareState === 'deleted_cloud') return 'deleted_cloud';
-    return compareState || 'unknown';
+    if (jobState === 'uploading') return 'uploading';
+    if (compareState && compareState !== 'pending') return compareState;
+    const jobIsNewer = !item.compared_at || String(item.job_updated_at || '') >= String(item.compared_at);
+    if (jobIsNewer && (jobState === 'done' || jobState === 'failed')) return jobState;
+    return compareState || jobState || 'unknown';
   }
   function compareItemLabel(item, stateName) {
     const labels = { pending: '待上传', uploading: '上传中', done: '已同步', failed: '失败', conflict: '冲突', skipped: '已存在', cloud_extra: '云端多出', deleted_cloud: '已删除云端多余' };
@@ -1333,7 +1332,9 @@ body.rail-collapsed .rail-fab{display:inline-flex}
         const relPath = String(item.rel_path || '—'); const targetRel = String(item.target_rel || '');
         const pathCell = element('td', 'path-cell'); const pathText = element('span', 'path-text', relPath); pathText.title = relPath; pathCell.append(pathText);
         if (targetRel && targetRel !== relPath) pathCell.append(element('div', 'dim tiny', '云端：' + targetRel));
-        const stateCell = element('td', 'state-cell'); stateCell.append(element('span', 'badge ' + compareItemTone(stateName), label));
+        const stateCell = element('td', 'state-cell'); const stateBadge = element('span', 'badge ' + compareItemTone(stateName), label);
+        stateBadge.title = stateName === 'done' ? '本次上传已完成' : stateName === 'skipped' ? '比对确认云端已存在，无需上传' : '';
+        stateCell.append(stateBadge);
         if (item.method && stateName === 'done') stateCell.append(element('div', 'dim tiny', '方式：' + String(item.method)));
         let detail = item.last_error ? safeErrorText(item.last_error) : textOr(item.detail, '');
         const detailCell = element('td'); const detailText = element('span', '', detail || '—'); detailText.title = detail; detailCell.append(detailText);
@@ -1348,7 +1349,7 @@ body.rail-collapsed .rail-fab{display:inline-flex}
           : (stateName === 'pending' || stateName === 'failed') ? '' : '当前状态不支持立即同步';
         if (syncDisabled) { syncButton.disabled = true; syncButton.title = syncDisabled; }
         else {
-          syncButton.title = '只立即上传该文件，忽略上传间隔与时间窗，仍遵守账号冷却与每日上限';
+          syncButton.title = '只立即上传该文件，仍遵守账号冷却与每日上限';
           syncButton.addEventListener('click', () => runBusy(syncButton, async () => {
             await post('/api/compare/item/sync', { rel_path: relPath });
             showToast('已开始立即同步：' + relPath);
@@ -1385,6 +1386,14 @@ body.rail-collapsed .rail-fab{display:inline-flex}
     }
     renderCompareJobsSummary(task, state.compareRunning, state.compareQueued);
   }
+  $('#clearCompareResultsBtn').addEventListener('click', () => confirmAction('清空比对结果', '将删除全部文件比对结果、目录差异和待上传队列项，保留已完成的上传记录。不会删除本地文件或云端文件。', '确认清空', async () => {
+    await runBusy($('#clearCompareResultsBtn'), async () => {
+      const result = safeObject(await post('/api/compare/results/clear'));
+      showToast('已清空比对结果：文件 ' + numberOr(result.removed_items) + ' 条，目录 ' + numberOr(result.removed_directories) + ' 条');
+      state.compareResult = null;
+      await Promise.allSettled([loadCompareResult(), loadCompareTasks(), loadOverview(), loadJobs()]);
+    }, '清空中…');
+  }));
   function renderCompareDirectories() {
     const result = safeObject(state.compareResult); const task = safeObject(result.task);
     const items = arrayValue(result.directories);
@@ -1395,7 +1404,7 @@ body.rail-collapsed .rail-fab{display:inline-flex}
       return (filter === 'all' || String(item.status || '') === filter) && (!query || path.toLowerCase().includes(query));
     });
     if (!filtered.length) {
-      const empty = element('tr'); const cell = element('td', 'empty'); cell.colSpan = 4;
+      const empty = element('tr'); const cell = element('td', 'empty'); cell.colSpan = 7;
       cell.append(icon('folder'), element('p', '', items.length ? '没有符合筛选条件的目录差异' : '暂无比对结果，请点击“立即比对”生成目录差异'));
       empty.append(cell); $('#directoryBody').replaceChildren(empty);
     } else {
@@ -1405,7 +1414,34 @@ body.rail-collapsed .rail-fab{display:inline-flex}
         const localOnly = item.status === 'local_only';
         const label = localOnly ? '本地独有' : item.status === 'cloud_only' ? '云端独有' : textOr(item.status, '未知');
         const stateCell = element('td', 'state-cell'); stateCell.append(element('span', 'badge ' + (localOnly ? 'warn' : 'info'), label));
-        row.append(pathCell, stateCell, element('td', '', textOr(item.detail, '—')), element('td', 'num', formatTime(item.updated_at || item.compared_at)));
+        const localFiles = numberOr(item.local_files, 0);
+        const cloudFiles = numberOr(item.cloud_files, 0);
+        const cloudSubdirs = numberOr(item.cloud_subdirs, 0);
+        const localCell = element('td', '', item.local_exists ? '有 · ' + localFiles + ' 个文件' : '无');
+        const cloudCell = element('td', '', item.cloud_exists ? '有 · ' + cloudFiles + ' 个文件' + (cloudSubdirs ? ' · ' + cloudSubdirs + ' 个子目录' : '') : '无');
+        const actionCell = element('td', '');
+        if (localOnly) {
+          const fixBtn = element('button', 'btn small', '在云端创建目录'); fixBtn.type = 'button';
+          fixBtn.addEventListener('click', () => runBusy(fixBtn, async () => {
+            const res = safeObject(await post('/api/compare/directory/fix', { action: 'create_cloud', rel_path: relPath }));
+            showToast('已补建云端目录 ' + numberOr(res.fixed) + ' 个：' + relPath);
+            await Promise.allSettled([loadCompareResult(), loadOverview()]);
+          }, '创建中…'));
+          actionCell.append(fixBtn);
+        } else if (item.status === 'cloud_only' && cloudFiles === 0 && cloudSubdirs === 0) {
+          const delBtn = element('button', 'btn danger small', '删除云端空目录'); delBtn.type = 'button';
+          delBtn.addEventListener('click', () => confirmAction('删除云端空目录', '确认只删除云端这个空目录（本地不存在此目录）：' + relPath, '确认删除', async () => {
+            const res = safeObject(await post('/api/compare/directory/fix', { action: 'delete_cloud', rel_path: relPath }));
+            showToast('已删除云端空目录 ' + numberOr(res.fixed) + ' 个：' + relPath);
+            await Promise.allSettled([loadCompareResult(), loadOverview()]);
+          }));
+          actionCell.append(delBtn);
+        } else if (item.status === 'cloud_only') {
+          actionCell.append(element('span', 'dim', '目录非空，不能一键删除'));
+        } else {
+          actionCell.append(element('span', 'dim', '—'));
+        }
+        row.append(pathCell, localCell, cloudCell, stateCell, element('td', '', textOr(item.detail, '—')), actionCell, element('td', 'num', formatTime(item.updated_at || item.compared_at)));
         return row;
       });
       $('#directoryBody').replaceChildren(...rows);
@@ -1414,6 +1450,12 @@ body.rail-collapsed .rail-fab{display:inline-flex}
     if (count) count.textContent = filter === 'all' && !query ? '共 ' + total + ' 条目录差异' + (items.length < total ? '（仅加载前 ' + items.length + ' 条）' : '') : '筛选出 ' + filtered.length + ' 条（全部 ' + total + ' 条）';
     const meta = $('#directoryResultMeta');
     if (meta) meta.textContent = task.id ? '任务 #' + task.id + ' · 本地独有 ' + numberOr(result.directory_counts?.local_only) + ' · 云端独有 ' + numberOr(result.directory_counts?.cloud_only) : '本地独有目录与云端独有目录';
+    const fixAllBtn = $('#directoryFixAllBtn');
+    if (fixAllBtn) {
+      const localOnlyCount = items.filter(item => item.status === 'local_only').length;
+      fixAllBtn.disabled = !localOnlyCount;
+      fixAllBtn.title = localOnlyCount ? '在云端补建 ' + localOnlyCount + ' 个缺失目录' : '没有需要补建的云端目录';
+    }
   }
   function renderCompareTasks() {
     const tasks = arrayValue(state.compareTasks);
@@ -1567,10 +1609,17 @@ body.rail-collapsed .rail-fab{display:inline-flex}
   $('#compareSearch').addEventListener('input', renderCompareResult);
   $('#directoryStatusFilter').addEventListener('change', renderCompareDirectories);
   $('#directorySearch').addEventListener('input', renderCompareDirectories);
+  $('#directoryFixAllBtn').addEventListener('click', () => confirmAction('一键补建云端目录', '将按本地目录结构在云端补建所有缺失的目录（不覆盖、不删除云端文件）。是否继续？', '确认补建', () => runBusy($('#directoryFixAllBtn'), async () => {
+    const res = safeObject(await post('/api/compare/directory/fix', { action: 'create_cloud' }));
+    showToast('已补建云端目录 ' + numberOr(res.fixed) + ' 个');
+    await Promise.allSettled([loadCompareResult(), loadOverview()]);
+  }, '补建中…')));
   $('#refreshCompareBtn').addEventListener('click', () => runBusy($('#refreshCompareBtn'), async () => { await Promise.allSettled([loadCompareTasks(), loadCompareResult(), loadOverview()]); showToast('比对结果已刷新'); }, '刷新中…'));
-  $$('[data-compare-start]').forEach(button => button.addEventListener('click', () => runBusy(button, async () => {
-    const data = safeObject(await post('/api/compare/start', {}));
-    showToast(data.queued ? '已提交比对：当前同步进行中，将等待同步完成后自动开始' : '目录比对已开始，完成后会直接更新同步文件列表');
+    $$('[data-compare-start], [data-compare-full]').forEach(button => button.addEventListener('click', () => runBusy(button, async () => {
+    const full = button.hasAttribute('data-compare-full');
+    const data = safeObject(await post('/api/compare/start', full ? { full: true } : {}));
+    const label = full ? '完整校准' : '增量处理';
+    showToast(data.queued ? '已提交' + label + '：当前同步进行中，将等待同步完成后自动开始' : label + '已开始，完成后会直接更新同步文件列表');
     await Promise.allSettled([loadOverview(), loadCompareTasks(), loadCompareResult()]);
   }, '提交中…')));
   $('#retryJobsBtn').addEventListener('click', () => runBusy($('#retryJobsBtn'), async () => { await post('/api/jobs/retry', {}); await Promise.allSettled([loadJobs(), loadOverview()]); showToast('已重试失败或冲突任务'); }, '重试中…'));
@@ -1606,6 +1655,24 @@ body.rail-collapsed .rail-fab{display:inline-flex}
   function deviceStatusText(status) {
     const map = { idle: '无进行中的授权', waiting: '等待扫码', pending: '等待扫码', scanned: '已扫码，等待确认', confirmed: '授权成功', authorized: '已授权', expired: '二维码已过期', cancelled: '已取消', canceled: '已取消', kicked: '已被踢下线', error: '授权失败' };
     return map[String(status || '').toLowerCase()] || (status ? String(status) : '无进行中的授权');
+  }
+  async function loadDeviceStatus() {
+    if (state.deviceStatusInFlight || state.authRefreshInFlight || $('#loginView').hidden === false) return;
+    state.deviceStatusInFlight = true;
+    try {
+      const data = safeObject(await get('/api/auth/device/status'));
+      const rawDevice = safeObject(data.device);
+      const previous = state.device && state.device.status;
+      const device = String(rawDevice.status || '').toLowerCase() === 'idle' ? null : rawDevice;
+      if (!device && !previous) return;
+      state.device = device;
+      if (previous !== (device && device.status)) {
+        if (device && !['pending', 'waiting', 'scanned'].includes(String(device.status).toLowerCase())) showToast('设备授权状态：' + deviceStatusText(device.status), ['error', 'expired'].includes(device.status) ? 'warn' : 'success');
+        if (!device || ['authorized', 'confirmed', 'expired', 'cancelled', 'canceled', 'error', 'kicked'].includes(String(device.status).toLowerCase())) await loadAuth();
+        else { renderAuth(); renderHealthChecks(); }
+      } else if (device) renderDevice();
+    } catch (error) { if (!isAuthExpired(error)) $('#deviceStatusText').textContent = errorMessage(error); }
+    finally { state.deviceStatusInFlight = false; }
   }
   async function loadAuth() {
     if (state.authRefreshInFlight || $('#loginView').hidden === false) return;
@@ -1669,7 +1736,7 @@ body.rail-collapsed .rail-fab{display:inline-flex}
     if (!/^\d{1,20}$/.test(clientId)) { showToast('请选择或输入数字 AppID', 'warn'); return; }
     runBusy($('#generateQrBtn'), async () => {
       const result = safeObject(await post('/api/auth/device', { client_id: clientId }));
-      state.device = safeObject(result.device || result); renderDevice(); renderAuth(); showToast('二维码已生成，请使用 115 App 扫码');
+      state.device = safeObject(result.device || result); state.auth = { ...safeObject(state.auth), device: state.device }; renderDevice(); renderAuth(); showToast('二维码已生成，请使用 115 App 扫码');
     }, '生成中…');
   });
   function renderQrFallbackPlaceholder() {
@@ -1688,15 +1755,21 @@ body.rail-collapsed .rail-fab{display:inline-flex}
     }
     $('#qrFrame').classList.remove('qr-placeholder');
     if (qrCode) {
-      const image = element('img'); image.alt = '115 设备授权二维码';
-      if (/^https?:\/\//.test(qrCode)) image.src = qrCode;
-      else if (String(qrCode).startsWith('data:image/')) image.src = qrCode;
-      else image.src = 'data:image/png;base64,' + qrCode;
-      $('#qrFrame').replaceChildren(image);
+      const frame = $('#qrFrame'); const current = frame.querySelector('img');
+      if (!current || current.dataset.qrCode !== qrCode) {
+        const image = element('img'); image.alt = '115 设备授权二维码'; image.dataset.qrCode = qrCode;
+        if (/^https?:\/\//.test(qrCode)) image.src = qrCode;
+        else if (String(qrCode).startsWith('data:image/')) image.src = qrCode;
+        else image.src = 'data:image/png;base64,' + qrCode;
+        frame.replaceChildren(image);
+      }
     } else if (qr) {
-      const canvas = element('canvas'); canvas.width = 220; canvas.height = 220; canvas.setAttribute('role', 'img'); canvas.setAttribute('aria-label', '115 设备授权二维码');
-      $('#qrFrame').replaceChildren(canvas);
-      try { drawQr(canvas, qr); } catch { canvas.replaceWith(icon('qr')); $('#qrExpire').textContent = '无法绘制二维码，请使用下方授权链接'; }
+      const frame = $('#qrFrame'); const current = frame.querySelector('canvas');
+      if (!current || current.dataset.qrCode !== qr) {
+        const canvas = element('canvas'); canvas.width = 220; canvas.height = 220; canvas.dataset.qrCode = qr; canvas.setAttribute('role', 'img'); canvas.setAttribute('aria-label', '115 设备授权二维码');
+        frame.replaceChildren(canvas);
+        try { drawQr(canvas, qr); } catch { canvas.replaceWith(icon('qr')); $('#qrExpire').textContent = '无法绘制二维码，请使用下方授权链接'; }
+      }
     } else {
       $('#qrFrame').replaceChildren(icon('qr'), element('span', '', '设备授权准备中…'));
     }
@@ -1873,12 +1946,12 @@ body.rail-collapsed .rail-fab{display:inline-flex}
   }
   function fieldAttributes(key) {
     if (key === 'port') return { min: 1, max: 65535, step: 1 };
-    if (['cloud_page_size', 'jitter_percent', 'part_size_mb', 'hash_chunk_mb'].includes(key)) return { min: 1, max: key === 'cloud_page_size' ? 1000 : key === 'jitter_percent' ? 100 : key === 'part_size_mb' ? 5120 : 128, step: 1 };
+    if (['cloud_page_size', 'part_size_mb', 'hash_chunk_mb'].includes(key)) return { min: 1, max: key === 'cloud_page_size' ? 1000 : key === 'part_size_mb' ? 5120 : 128, step: 1 };
     if (key === 'max_cloud_folders') return { min: 1, max: 1000000, step: 1 };
-    if (['min_interval_seconds', 'jitter_seconds', 'max_uploads_per_run', 'max_uploads_per_day', 'retry_max', 'request_timeout_seconds', 'api_interval_seconds', 'poll_interval_seconds'].includes(key)) return { min: key === 'request_timeout_seconds' ? 5 : key === 'poll_interval_seconds' ? 1 : 0, max: key === 'retry_max' ? 20 : key === 'api_interval_seconds' ? 3600 : 86400, step: 1 };
-    if (key === 'interval_minutes') return { min: 1, max: 43200, step: 1 };
-    if (key === 'scan_poll_seconds') return { min: 5, max: 3600, step: 1 };
+    if (['max_uploads_per_run', 'max_uploads_per_day', 'retry_max', 'request_timeout_seconds', 'api_interval_seconds', 'poll_interval_seconds'].includes(key)) return { min: key === 'request_timeout_seconds' ? 5 : key === 'poll_interval_seconds' ? 1 : 0, max: key === 'retry_max' ? 20 : key === 'api_interval_seconds' ? 3600 : 86400, step: 1 };
     if (key === 'full_scan_hours') return { min: 0, max: 720, step: 1 };
+    if (key === 'event_debounce_seconds') return { min: 1, max: 60, step: 1 };
+    if (key === 'snapshot_ttl_seconds') return { min: 0, max: 86400, step: 1 };
     if (key === 'network_check_seconds' || key === 'probe_timeout_seconds' || key === 'cooldown_minutes' || key === 'max_cooldown_minutes') return { min: 5, max: key === 'probe_timeout_seconds' ? 120 : 4320, step: 1 };
     if (key === 'network_fail_threshold' || key === 'account_check_minutes') return { min: 1, max: key === 'account_check_minutes' ? 10080 : 20, step: 1 };
     if (key === 'request_budget_per_hour') return { min: 1, max: 1000000, step: 1 };
@@ -1928,10 +2001,9 @@ body.rail-collapsed .rail-fab{display:inline-flex}
   }
   function setSaveState(text) { $$('.save-state').forEach(node => { node.textContent = text; }); }
   function renderConfigForm() {
-    const skipFields = { storage: ['local_root', 'target_path', 'target_cid'], schedule: ['mode', 'daily_time'], limits: ['jitter_seconds'] };
+    const skipFields = { storage: ['local_root', 'target_path', 'target_cid'], limits: ['min_interval_seconds', 'jitter_seconds'] };
     const scheduleGroups = {
-      compare: ['compare_enabled', 'scan_poll_seconds', 'full_scan_hours', 'compare_window_enabled', 'compare_window_start', 'compare_window_end'],
-      sync: ['enabled', 'interval_minutes', 'jitter_percent', 'window_enabled', 'window_start', 'window_end']
+      compare: ['watch_enabled', 'auto_reconcile', 'auto_upload', 'full_scan_hours', 'event_debounce_seconds']
     };
     Object.entries(state.config).forEach(([section, values]) => {
       if (section === 'auth') return;
@@ -2396,7 +2468,11 @@ body.rail-collapsed .rail-fab{display:inline-flex}
       ['App 服务', state.connected ? '连接正常' : '连接异常'],
       ['本地挂载说明', '/source · storage 只读挂载'],
       ['目标目录', normalizePath(config.storage?.target_path) + ' · CID ' + textOr(config.storage?.target_cid, '0')],
-      ['定时同步', config.schedule?.enabled ? (config.schedule.mode === 'daily' ? '已启用 · 每天 ' + textOr(config.schedule.daily_time, '03:30') : '已启用 · 每 ' + numberOr(config.schedule.interval_minutes, 60) + ' 分钟') : '未启用'],
+      ['本地监听', (config.schedule?.watch_enabled ?? true) ? '已开启' : '未开启'],
+      ['自动整理', (config.schedule?.auto_reconcile ?? true) ? '已开启 · 仅文件 rename/move' : '未开启'],
+      ['自动上传', (config.schedule?.auto_upload ?? true) ? '已开启' : '未开启（仅更新队列）'],
+      ['云端快照缓存', numberOr(config.storage?.snapshot_ttl_seconds, 300) + ' 秒'],
+      ['定期完整校准', numberOr(config.schedule?.full_scan_hours, 24) > 0 ? '每 ' + numberOr(config.schedule.full_scan_hours, 24) + ' 小时' : '已禁用 · 可手动校准'],
       ['账号健康', textOr(health.status_label || health.status, '检测中')],
       ['请求次数上限', numberOr(config.health?.request_budget_per_hour, 120) + ' 次/小时 · ' + numberOr(config.health?.request_budget_per_day, 1200) + ' 次/日'],
       ['任务引擎', stats.running ? '同步中' : '空闲'],

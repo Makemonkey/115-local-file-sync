@@ -22,6 +22,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "cloud_page_size": 500,
         "max_cloud_folders": 10000,
         "incremental_enabled": True,
+        "snapshot_ttl_seconds": 300,
     },
     "filters": {
         "exclude_extensions": [".tmp", ".partial", ".crdownload"],
@@ -37,20 +38,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "remote_delete": False,
     },
     "schedule": {
-        "compare_enabled": False,
-        "compare_window_enabled": False,
-        "compare_window_start": "00:00",
-        "compare_window_end": "23:59",
-        "scan_poll_seconds": 30,
+        "watch_enabled": True,
+        "auto_reconcile": True,
+        "auto_upload": True,
         "full_scan_hours": 24,
-        "enabled": False,
-        "interval_minutes": 60,
-        "jitter_percent": 30,
-        "window_enabled": False,
-        "window_start": "01:00",
-        "window_end": "07:00",
-        "mode": "interval",
-        "daily_time": "03:30",
+        "event_debounce_seconds": 3,
     },
     "limits": {
         "min_interval_seconds": 30,
@@ -176,7 +168,15 @@ def _string_list(value: Any, name: str, max_items: int = 500) -> list[str]:
 def validate_config(raw: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError("配置必须是 JSON 对象")
-    cfg = AppConfig.from_dict(raw).merged()
+    schedule_values = raw.get("schedule", {})
+    if not isinstance(schedule_values, dict):
+        raise ValueError("同步配置必须是 JSON 对象")
+    clean_raw = dict(raw)
+    clean_raw["schedule"] = {
+        key: schedule_values[key] if key in schedule_values else copy.deepcopy(default)
+        for key, default in DEFAULT_CONFIG["schedule"].items()
+    }
+    cfg = AppConfig.from_dict(clean_raw).merged()
     server, storage = cfg["server"], cfg["storage"]
     filters, policies, schedule = cfg["filters"], cfg["policies"], cfg["schedule"]
     limits, auth, advanced = cfg["limits"], cfg["auth"], cfg["advanced"]
@@ -215,6 +215,7 @@ def validate_config(raw: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(storage.get("incremental_enabled", True), bool):
         raise ValueError("启用增量扫描必须是布尔值")
     storage["incremental_enabled"] = bool(storage.get("incremental_enabled", True))
+    storage["snapshot_ttl_seconds"] = _int(storage.get("snapshot_ttl_seconds", 300), "云端快照缓存秒数", 0, 86400)
     storage["cloud_page_size"] = _int(storage["cloud_page_size"], "云端分页大小", 1, 1000)
     storage["max_cloud_folders"] = _int(storage["max_cloud_folders"], "云端目录上限", 1, 1000000)
 
@@ -247,40 +248,11 @@ def validate_config(raw: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(policies["remote_delete"], bool):
         raise ValueError("删除规则开关必须是布尔值")
 
-    if not isinstance(schedule.get("compare_enabled", False), bool):
-        raise ValueError("自动比对开关必须是布尔值")
-    schedule["compare_enabled"] = bool(schedule.get("compare_enabled", False))
-    if not isinstance(schedule.get("compare_window_enabled", False), bool):
-        raise ValueError("比对时间窗开关必须是布尔值")
-    schedule["compare_window_enabled"] = bool(schedule.get("compare_window_enabled", False))
-    for key, label in [("compare_window_start", "比对时间窗开始"), ("compare_window_end", "比对时间窗结束")]:
-        value = schedule.get(key)
-        if not isinstance(value, str) or not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", value.strip()):
-            raise ValueError(f"{label}格式应为 HH:MM")
-        schedule[key] = value.strip()
-    if schedule["compare_window_enabled"] and schedule["compare_window_start"] == schedule["compare_window_end"]:
-        raise ValueError("比对时间窗开始和结束不能相同")
-    if not isinstance(schedule["enabled"], bool):
-        raise ValueError("自动同步开关必须是布尔值")
-    if schedule["mode"] not in {"interval", "daily"}:
-        raise ValueError("定时模式只能是 interval 或 daily")
-    if not isinstance(schedule["daily_time"], str) or not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", schedule["daily_time"].strip()):
-        raise ValueError("每日运行时间格式应为 HH:MM")
-    schedule["daily_time"] = schedule["daily_time"].strip()
-    schedule["interval_minutes"] = _int(schedule["interval_minutes"], "上传间隔（分钟）", 1, 43200)
-    schedule["jitter_percent"] = _int(schedule["jitter_percent"], "随机浮动比例", 0, 100)
-    if not isinstance(schedule.get("window_enabled", False), bool):
-        raise ValueError("运行时间窗开关必须是布尔值")
-    schedule["window_enabled"] = bool(schedule.get("window_enabled", False))
-    for key, label in [("window_start", "时间窗开始"), ("window_end", "时间窗结束")]:
-        value = schedule.get(key)
-        if not isinstance(value, str) or not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", value.strip()):
-            raise ValueError(f"{label}格式应为 HH:MM")
-        schedule[key] = value.strip()
-    if schedule["window_enabled"] and schedule["window_start"] == schedule["window_end"]:
-        raise ValueError("时间窗开始和结束不能相同")
-    schedule["scan_poll_seconds"] = _int(schedule.get("scan_poll_seconds", 30), "增量扫描检查间隔（秒）", 5, 3600)
-    schedule["full_scan_hours"] = _int(schedule.get("full_scan_hours", 24), "全量扫描间隔（小时）", 0, 720)
+    for key in ("watch_enabled", "auto_reconcile", "auto_upload"):
+        if not isinstance(schedule[key], bool):
+            raise ValueError(f"{key} 必须是布尔值")
+    schedule["full_scan_hours"] = _int(schedule["full_scan_hours"], "全量校准间隔（小时）", 0, 720)
+    schedule["event_debounce_seconds"] = _int(schedule["event_debounce_seconds"], "事件去抖时间（秒）", 1, 60)
 
     for key, low, high in [
         ("min_interval_seconds", 0, 86400),

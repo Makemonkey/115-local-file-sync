@@ -7,7 +7,7 @@
 | 组件 | 技术栈 | 职责 |
 | --- | --- | --- |
 | `sync115` | Python 3.12、FastAPI、SQLite、httpx | Web 界面、配置、比对任务、同步队列、调度、授权、风控、通知、AI 助手 |
-| `sync115-storage` | Go 1.23 标准库 | 115 Open API 连接器、本地目录浏览/扫描、inotify 增量监听、云端快照、秒传/上传、云端删除 |
+| `sync115-storage` | Go 1.23 标准库 | 115 Open API 连接器、本地目录浏览/扫描、inotify 监听与长轮询事件推送、云端快照、秒传/上传、云端删除 |
 
 两个容器位于同一内部 Docker 网络，控制台通过 `http://sync115-storage:8080` 调用 storage，请求头携带 `X-Internal-Token`。storage 不映射宿主机端口。
 
@@ -49,9 +49,11 @@ v0.4.0 起，目录比对与同步上传是两个独立阶段：
 
 ```mermaid
 flowchart LR
-    Trigger[手动“立即比对”或自动比对计划] --> Scan[storage 扫描本地文件]
+    Watch[storage /v1/watch 长轮询事件] --> Debounce[去抖合并与同步规则过滤]
+    Manual[手动增量处理/完整校准] --> Scan[storage 扫描本地变化或全量校准]
+    Debounce --> Scan
     Scan --> Diff[与本地 files 表比对]
-    Diff --> Snapshot[读取 115 云端目录快照]
+    Diff --> Snapshot[按需读取相关云端目录或完整快照]
     Snapshot --> Plan[生成差异计划]
     Plan --> Item[(compare_items 比对结果)]
     Plan --> Directory[(compare_directories 目录差异)]
@@ -59,24 +61,27 @@ flowchart LR
     Plan --> Task[(compare_tasks 比对任务)]
 ```
 
-- 全量比对：重新扫描本地并替换 `files`，再读取云端快照生成队列。storage 全量扫描会同时返回本地目录列表，用于目录级差异比对。
-- 增量比对：storage 通过 inotify 监听变化，App 应用新增/修改/删除；仅本地删除且不需要云端快照时直接处理并返回。
+- 全量比对：重新扫描本地并替换 `files`，再读取完整云端快照生成队列与目录差异。启动、监听不可用、事件溢出、每日校准或手动完整校准会触发。
+- 增量比对：App 通过 `/v1/watch` 长轮询接收 inotify 事件，去抖后先按同步规则过滤，再调用 incremental 扫描；仅本地删除或规则过滤的变化不访问云端。
+- 保留目录结构时，新增/修改文件只读取相关云端父目录；增量结果仅更新受影响路径，不清空完整比对的其他结果。发现同内容候选但无法确认跨目录全局唯一时，暂停整理并等待完整校准。
 - 比对结果会写入 `compare_items`，供 Web“比对结果列表”展示；同时生成/更新 `jobs` 中的待上传、冲突等任务。
 - 目录级差异写入 `compare_directories`：`local_only` 表示本地目录在云端不存在，`cloud_only` 表示云端目录在本地不存在；目录页签支持按状态筛选与关键字搜索。
 - 比对结果按云端相对路径分类：本地新增且云端缺失 → 待上传；本地与云端同路径 → 已存在，若大小/哈希不同则按覆盖策略标记冲突或待覆盖；仅云端存在 → 记为“云端多出”，默认不自动处理，开启删除策略时才会删除云端副本。
-- 跨目录重复识别：对本地目标路径在云端缺失的文件，先在同字节大小的云端候选中按“文件名完全相同”与“规范化文件名/扩展名相同”规则识别；剩余候选在启用大模型且 `ai.compare_match=true` 时分批调用 AI 判断，AI 失败或无法确认时回退为待上传。被识别的云端文件计入保护集合，不进入云端多出与删除列表。
-- AI 匹配通过 `app/ai_assistant.py` 的 `match_duplicates()` 复用 OpenAI 兼容 `/chat/completions` 接口，要求模型只返回 JSON 映射并严格校验编号范围；文件路径仅作为匹配数据发送。
+- 自动整理：对本地目标路径在云端缺失的文件，先在同字节大小的云端候选中按本地规则寻找；`ai.compare_match=true` 时 AI 可补充候选，但只有 `size + SHA1` 同时一致才确认同一文件。AI 未配置、调用失败或无法确认时自动降级本地规则，不阻塞普通处理。
+- 候选确认且云端路径不同、目标无冲突时，自动执行云端文件 rename/move，随后刷新相关目录并重比对；有多个同内容候选、目标名冲突、哈希缺失或操作结果不确定时，记录冲突并暂停自动操作，不擅自选择、覆盖或删除。
+- 当前自动整理仅覆盖文件级 rename/move；自动目录改名/移动尚未实现。手动目录重命名接口不等同于自动目录整理。
+- AI 候选识别通过 `app/ai_assistant.py` 的 `match_duplicates()` 复用 OpenAI 兼容 `/chat/completions` 接口，要求模型只返回 JSON 映射并严格校验编号范围；文件路径仅作为匹配数据发送。
 - 重复比对时会保留已有的待上传任务并准确计入汇总，不会出现“列表有待上传项但汇总为 0”的情况。
-- 比对阶段不会调用上传接口。
+- 比对与自动整理阶段不会调用上传接口；旧版云端删除为独立显式策略，不属于自动整理。
 
 ### 2.2 同步上传（只消费队列，不比对）
 
 ```mermaid
 flowchart LR
-    Start[手动“开始同步”或自动同步计划] --> Precheck[检查账号/网络/冷却]
+    Start[手动“开始同步”或变化后自动上传] --> Precheck[检查账号/网络/冷却/硬预算]
     Precheck --> Jobs[读取 pending 任务]
     Jobs --> Upload[逐个上传：秒传或普通上传]
-    Upload --> Wait[按上传间隔 ± 随机浮动等待]
+    Upload --> Wait[遵守 API 调用间隔]
     Wait --> Next{还有待上传且未达上限?}
     Next -->|是| Upload
     Next -->|否| Done[记录 run 并通知]
@@ -84,9 +89,10 @@ flowchart LR
 
 - 同步只读取现有 `jobs` 队列，不会自动重新扫描本地或读取云端快照。
 - 队列为空时手动开始同步会提示先执行目录比对。
-- 每个文件上传完成后，下一次上传前等待 `上传间隔 × (1 ± 随机浮动%)`；该等待跨调度周期生效，不会因周期重启而绕过。
-- 自动同步仅在同步时间窗内开始新的上传；手动开始不受时间窗限制，但仍遵守间隔、冷却、单轮/每日上限与请求预算。
-- 默认关闭云端删除；开启后比对阶段会删除云端多出的文件。
+- 上传遵守 API 调用间隔、冷却、单轮/每日上限与统一请求预算；旧上传随机间隔和时间窗已移除。
+- `schedule.auto_upload` 默认开启；存在待上传任务时自动触发同步。关闭后仍更新队列，但不自动消费，只能手动开始。
+- 手动开始不受自动开关限制，但仍遵守间隔、冷却、单轮/每日上限与请求预算。
+- 自动匹配/整理本身不会删除云端文件。旧版云端删除默认关闭，只有显式开启独立策略后才会在对齐阶段删除云端多出文件。
 
 ### 2.3 互斥与排队
 
@@ -97,29 +103,32 @@ flowchart LR
 
 ## 3. 调度模型
 
-### 3.1 比对计划
+### 3.1 事件驱动与完整校准
 
-配置位于 `schedule` 的比对字段：
+`schedule` 仅保留以下字段，旧定时字段在配置校验时被丢弃：
 
-- `compare_enabled`：自动比对开关；关闭时仅响应手动“立即比对”。
-- `scan_poll_seconds`：自动比对开启后，增量检查的轮询间隔（默认 30 秒，5–3600）。
-- `full_scan_hours`：全量扫描与云端校准间隔（默认 24 小时，0 表示仅启动/手动全量）。
-- `compare_window_enabled/start/end`：比对时间窗，支持跨午夜；手动比对不受时间窗限制。
+- `watch_enabled`：本地监听开关，默认 `true`；关闭后仍支持手动处理和每日校准。
+- `event_debounce_seconds`：事件去抖时间，默认 3 秒，范围 1–60 秒。
+- `auto_reconcile`：自动整理开关，默认 `true`；仅在哈希确认、候选唯一且目标无冲突时整理云端文件路径。
+- `auto_upload`：自动上传开关，默认 `true`；关闭后只更新队列，不自动消费。
+- `full_scan_hours`：定期完整校准间隔，默认 24 小时，范围 0–720；0 表示禁用定期校准，但不影响启动或手动校准。
 
-### 3.2 同步计划
+正常运行时每天最多完整校准一次。服务启动、watcher 不可用、事件日志溢出或手动请求时也会校准；监听不可用时通过本地扫描恢复变化检测。
 
-配置位于 `schedule` 的同步字段：
+### 3.2 上传调度
 
-- `enabled`：自动同步开关。
-- `interval_minutes` / `jitter_percent`：逐个上传的基础间隔与随机浮动。
-- `window_enabled/start/end`：同步时间窗，支持跨午夜。
+上传没有独立定时计划，由手动操作或自动上传开关触发。每个文件上传完成后遵守 `limits.api_interval_seconds`，并受统一请求预算、冷却和单轮/每日上限约束。旧 `enabled`、`interval_minutes`、`jitter_percent` 与时间窗字段不再存在。
 
-### 3.3 限制与风控
+### 3.3 云端快照缓存
+
+`storage.snapshot_ttl_seconds` 控制云端目录快照复用时间，默认 300 秒，范围 0–86400；0 表示不缓存。增量处理只请求变化文件涉及的父目录并复用其缓存；完整校准读取整个目标目录。手动“立即比对”提交 `POST /api/compare/start {}`，“完整校准”提交 `{"full": true}` 并强制刷新快照。
+
+### 3.4 限制与风控
 
 - `limits.max_uploads_per_run` / `max_uploads_per_day`：单轮/每日上传上限（0 为不限制）。
-- `limits.min_interval_seconds`：上传最小间隔下限。
+- `limits.api_interval_seconds`：115 API 调用间隔；旧上传最小间隔字段不参与调度。
 - `health`：账号/网络检查、冷却时间、每小时/每天请求预算与提醒线。
-- 请求预算由 `access_budget.py` 统计，内部请求日志会记录 `storage /v1/...` 调用耗时；`/v1/account` 实际对应 115 用户信息接口，`/v1/local-browse` 为本地目录列表。
+- 请求预算由 `access_budget.py` 统计，采用请求前预留、响应后结算的硬限额；自动比对和上传共享预算，触顶返回 429 与 `Retry-After`。`/v1/scan`、`/v1/local-browse`、`/v1/watch` 不消耗云端预算，内部请求日志记录 `storage /v1/...` 调用耗时。
 - 发生 401/授权失效、限流或网络异常时，同步会进入相应冷却/失败处理，不会绕过预算继续上传。
 
 ## 4. 数据库表（SQLite）
@@ -151,10 +160,10 @@ flowchart LR
 | `POST /api/login` 等 | 登录与会话 |
 | `GET /api/health` | 服务版本与健康状态 |
 | `GET /api/stats` | 总览：同步队列统计、最近运行、比对运行/排队状态、最近比对任务、磁盘等 |
-| `POST /api/compare/start` | 触发目录比对；同步进行中时返回 `queued: true` 并排队 |
+| `POST /api/compare/start` | 触发目录处理；`{}` 为增量处理，`{full: true}` 为强制全量校准并刷新云端快照；同步进行中时返回 `queued: true` 并排队 |
 | `GET /api/compare/tasks` | 比对任务记录列表与当前运行/排队状态 |
 | `GET /api/compare/result` | 最近一次比对结果明细（支持 `limit`，默认最多 10000 条）与文件计数，以及目录差异 `directories` / `directory_counts` / `directory_total` |
-| `POST /api/compare/item/sync` | 对单条待上传/失败任务立即执行一次上传；忽略上传间隔与时间窗，仍遵守冷却、预算与每日上限 |
+| `POST /api/compare/item/sync` | 对单条待上传/失败任务立即执行一次上传；不等待自动调度，仍遵守冷却、预算与每日上限 |
 | `POST /api/compare/item/delete` | 仅从最近比对结果和待上传队列移除条目，不删除本地或云端文件 |
 | `POST /api/cloud/folder/rename` | 按云端路径重命名单个文件夹（调用 storage `/v1/folders/rename`，校验目录、名称与同名冲突，不上传或删除文件） |
 | `POST /api/sync/start` | 开始同步；队列为空时返回 409；比对进行中会排队等待 |
@@ -179,8 +188,9 @@ storage 仅监听内部网络，所有 `/v1/*` 请求都要求 `X-Internal-Token
 | 接口 | 说明 |
 | --- | --- |
 | `GET /v1/health` / `GET /v1/storage` | 健康状态、挂载根、监听状态与磁盘信息 |
-| `POST /v1/scan` | 本地扫描；支持 `include_extensions`、`incremental`，返回文件、删除列表、是否全量等 |
-| `GET /v1/local-browse` | 浏览本地挂载目录 |
+| `POST /v1/scan` | 本地扫描；支持 `include_extensions`、`incremental`，返回文件、删除列表、是否全量等；不消耗云端预算 |
+| `GET /v1/watch` | 长轮询 inotify 事件，参数 `after_version`、`timeout`，返回版本、路径、`full_required`、`watcher_ready`；不消费扫描变化 |
+| `GET /v1/local-browse` | 浏览本地挂载目录；不消耗云端预算 |
 | `GET /v1/cloud-list` | 读取云端目标目录快照（目录与文件列表） |
 | `GET /v1/cloud-browse` 等 | 云端目录浏览 |
 | `POST /v1/upload` / `POST /v1/hash` | 秒传/普通上传与本地文件哈希 |
@@ -191,9 +201,10 @@ storage 仅监听内部网络，所有 `/v1/*` 请求都要求 `X-Internal-Token
 ### 6.1 增量监听
 
 - Linux 下 `watch_linux.go` 使用 `inotify_init1(CLOEXEC|NONBLOCK)` 递归添加监听，维护内存文件快照 `localWatch.files`。
+- `watch_events.go` 保存有界版本事件日志（最多 1024 个事件、16384 个路径引用）；`/v1/watch` 按游标非消费读取事件，不影响 `/v1/scan` 的 dirty 路径消费。
+- 无事件时请求等待至超时；watcher 不可用立即返回 `watcher_ready=false`，重启或游标过期返回 `full_required=true`。
 - 监听事件标记 dirty 路径；`/v1/scan` 的 incremental 模式只重新检查 dirty 路径并处理删除。
-- 首次全量扫描或手动全量扫描会刷新快照；监听不可用、快照缺失或事件队列溢出时自动回退全量扫描。
-- 目录切换（`source_subdir`）会重置监听。
+- 首次全量扫描或手动全量扫描会刷新快照；监听不可用、快照缺失或事件队列溢出时自动回退全量扫描。目录切换会重置监听。
 
 ### 6.2 115 连接器与上传
 
@@ -217,5 +228,5 @@ storage 仅监听内部网络，所有 `/v1/*` 请求都要求 `X-Internal-Token
 
 - 项目本身是通用的本地文件同步器，不限制文件类型；默认预设常见视频扩展名白名单（22 种），用户可自行增删，或清空扩展名白名单以同步任意类型文件。
 - 当前版本实现本地 → 115 云端的单向同步流程；云端 → 本地下载、反向同步与双向同步尚未实现。
-- 保留逐个上传、随机间隔、时间窗、限流冷却与请求预算，不引入 rclone 接管扫描或同步。
+- 保留逐个上传、API 调用间隔、限流冷却与统一硬预算控制，不引入 rclone 接管扫描或同步。
 - 未来可优化点：云端目录快照的持久化缓存/增量刷新、多任务并发可视化进度、更细的 115 接口预算拆分等。
