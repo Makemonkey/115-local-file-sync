@@ -354,6 +354,43 @@ func (c *cloudClient) browse(ctx context.Context, dirPath string) (map[string]an
 }
 
 func (c *cloudClient) cloudList(ctx context.Context, rootPath string, maxDirectories int) (map[string]any, error) {
+	return c.cloudListWithProgress(ctx, rootPath, maxDirectories, "")
+}
+
+func (c *cloudClient) setCloudListProgress(id string, directories, files, pending int, running bool, livePaths []cloudProgressItem) {
+	if id == "" {
+		return
+	}
+	c.progressMu.Lock()
+	defer c.progressMu.Unlock()
+	if c.progresses == nil {
+		c.progresses = make(map[string]*cloudListProgress)
+	}
+	if len(c.progresses) > 64 {
+		c.progresses = make(map[string]*cloudListProgress)
+	}
+	paths := append([]cloudProgressItem(nil), livePaths...)
+	if len(paths) > 12 {
+		paths = paths[len(paths)-12:]
+	}
+	c.progresses[id] = &cloudListProgress{Directories: directories, Files: files, Pending: pending, Running: running, LivePaths: paths}
+}
+
+func (c *cloudClient) cloudListProgress(id string) cloudListProgress {
+	if id == "" {
+		return cloudListProgress{}
+	}
+	c.progressMu.Lock()
+	defer c.progressMu.Unlock()
+	if progress, ok := c.progresses[id]; ok {
+		return *progress
+	}
+	return cloudListProgress{}
+}
+
+func (c *cloudClient) cloudListWithProgress(ctx context.Context, rootPath string, maxDirectories int, progressID string) (map[string]any, error) {
+	c.setCloudListProgress(progressID, 0, 0, 1, true, nil)
+	defer c.setCloudListProgress(progressID, 0, 0, 0, false, nil)
 	cleaned, err := cleanMountPath(rootPath)
 	if err != nil {
 		return nil, err
@@ -383,6 +420,7 @@ func (c *cloudClient) cloudList(ctx context.Context, rootPath string, maxDirecto
 		}
 		visited[current.cid] = true
 		listedDirectories++
+		c.setCloudListProgress(progressID, listedDirectories, len(files), len(queue), true, []cloudProgressItem{{Kind: "云端目录", Path: path.Join(cleaned, current.prefix)}})
 		entries, err := c.listDir(ctx, current.cid)
 		if err != nil {
 			return nil, err
@@ -393,6 +431,9 @@ func (c *cloudClient) cloudList(ctx context.Context, rootPath string, maxDirecto
 				relative = path.Join(current.prefix, entry.Fn)
 			}
 			if entry.IsDir() {
+				if progressID != "" {
+					c.setCloudListProgress(progressID, listedDirectories, len(files), len(queue), true, []cloudProgressItem{{Kind: "云端目录", Path: path.Join(cleaned, relative)}})
+				}
 				if maxDirectories <= 0 || len(directories) >= maxDirectories {
 					truncated = true
 					break
@@ -401,6 +442,9 @@ func (c *cloudClient) cloudList(ctx context.Context, rootPath string, maxDirecto
 				directories = append(directories, cloudDirectoryEntry{Path: relative, ID: entry.Fid, Parent: parent, Name: entry.Fn})
 				queue = append(queue, queueItem{cid: entry.Fid, prefix: relative})
 			} else {
+				if progressID != "" {
+					c.setCloudListProgress(progressID, listedDirectories, len(files), len(queue), true, []cloudProgressItem{{Kind: "云端文件", Path: path.Join(cleaned, relative)}})
+				}
 				files = append(files, cloudFileEntry{
 					Path:     relative,
 					Size:     entry.FS,
@@ -410,6 +454,7 @@ func (c *cloudClient) cloudList(ctx context.Context, rootPath string, maxDirecto
 				})
 			}
 		}
+		c.setCloudListProgress(progressID, listedDirectories, len(files), len(queue), true, []cloudProgressItem{{Kind: "云端目录", Path: path.Join(cleaned, current.prefix)}})
 		if truncated || (maxDirectories > 0 && listedDirectories >= maxDirectories) {
 			truncated = true
 			break

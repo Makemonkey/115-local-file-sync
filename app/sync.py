@@ -389,6 +389,45 @@ class SyncService:
         files.sort(key=lambda item: item["rel_path"])
         return files
 
+    async def _snapshot_with_progress(
+        self, task_id: int, path: str, max_directories: int, *, use_cache: bool,
+    ) -> dict[str, Any]:
+        progress_id = f"{task_id}-{int(time.time() * 1000)}"
+        snapshot_task = asyncio.create_task(
+            self.storage.snapshot(path, max_directories=max_directories, use_cache=use_cache, progress_id=progress_id),
+        )
+        try:
+            while not snapshot_task.done():
+                await asyncio.wait({snapshot_task}, timeout=1.0)
+                if snapshot_task.done():
+                    break
+                try:
+                    live = await self.storage.snapshot_progress(progress_id)
+                except Exception:
+                    continue
+                if not live.get("running"):
+                    await asyncio.sleep(0.2)
+                    continue
+                directories = max(0, int(live.get("directories") or 0))
+                files = max(0, int(live.get("files") or 0))
+                pending = max(0, int(live.get("pending") or 0))
+                live_paths = live.get("live_paths") if isinstance(live.get("live_paths"), list) else []
+                current_path = str(live_paths[-1].get("path") or "") if live_paths and isinstance(live_paths[-1], dict) else ""
+                ratio = directories / (directories + pending) if directories + pending > 0 else 0.0
+                progress = min(64.0, 38.0 + ratio * 26.0)
+                phase = f"读取云端目录 · 已处理 {directories} 个目录、{files} 个文件"
+                if pending:
+                    phase += f"、待处理 {pending} 个"
+                self._compare_progress = {
+                    "task_id": task_id, "progress": round(progress, 1), "progress_done": directories,
+                    "progress_total": 0, "phase": phase, "current_path": current_path, "live_paths": live_paths,
+                }
+                self.db.update_compare_progress(task_id, round(progress, 1), phase)
+            return await snapshot_task
+        except asyncio.CancelledError:
+            snapshot_task.cancel()
+            raise
+
     @staticmethod
     def _cloud_snapshot_scope(snapshot: dict[str, Any]) -> tuple[dict[str, tuple[int, str]], dict[str, str], set[str], dict[str, str]]:
         files: dict[str, tuple[int, str]] = {}
@@ -447,14 +486,35 @@ class SyncService:
                 "progress_total": 0, "phase": "扫描本地文件",
             }
             self.db.update_compare_progress(pre_task_id, 3, "扫描本地文件")
+        scan_progress_id = f"scan-{pre_task_id}-{int(time.time() * 1000)}"
         try:
-            result = await self.storage.scan(
+            scan_task = asyncio.create_task(self.storage.scan(
                 filters["exclude_extensions"],
                 filters["exclude_dir_keywords"],
                 str(config["storage"].get("local_root") or "/"),
                 include_extensions=filters.get("include_extensions") or [],
                 incremental=not force_full,
-            )
+                progress_id=scan_progress_id,
+            ))
+            scan_started = time.monotonic()
+            while not scan_task.done():
+                await asyncio.wait({scan_task}, timeout=1.0)
+                elapsed = max(0, int(time.monotonic() - scan_started))
+                try:
+                    live = await self.storage.snapshot_progress(scan_progress_id)
+                except Exception:
+                    live = {}
+                live_paths = live.get("live_paths") if isinstance(live.get("live_paths"), list) else []
+                current_path = str(live_paths[-1].get("path") or "") if live_paths and isinstance(live_paths[-1], dict) else ""
+                phase = f"扫描本地文件 · 已扫描 {int(live.get('files') or 0)} 个文件、{int(live.get('directories') or 0)} 个目录（{elapsed} 秒）"
+                self._compare_progress = {
+                    "task_id": pre_task_id, "progress": min(30.0, 3.0 + elapsed * 0.2),
+                    "progress_done": int(live.get("files") or 0), "progress_total": 0, "phase": phase,
+                    "current_path": current_path, "live_paths": live_paths,
+                }
+                if pre_task_id is not None:
+                    self.db.update_compare_progress(pre_task_id, min(30.0, 3.0 + elapsed * 0.2), phase)
+            result = await scan_task
         except (AuthRequired, RateLimited, CloudError) as exc:
             if isinstance(exc, RateLimited):
                 self.monitor.penalize(str(exc), classified=True)
@@ -541,10 +601,10 @@ class SyncService:
         self.compare_busy = True
         self.compare_task_id = task_id
         self._compare_progress = {
-            "task_id": task_id, "progress": 35.0, "progress_done": 0,
-            "progress_total": 0, "phase": "读取云端目录",
+            "task_id": task_id, "progress": 36.0, "progress_done": 0,
+            "progress_total": 0, "phase": "准备读取云端目录",
         }
-        self.db.update_compare_progress(task_id, 35, "读取云端目录")
+        self.db.update_compare_progress(task_id, 36, "准备读取云端目录")
         if is_full:
             self.db.log("INFO", "开始全量目录比对：正在扫描本地文件并读取 115 云端目录，云端目录较多时可能需要几分钟")
         else:
@@ -603,8 +663,8 @@ class SyncService:
                 parents = sorted({str(PurePosixPath(rel).parent) for rel in changed_rels})
                 for parent in parents:
                     scope_path = join_target_path(target_path, parent)
-                    snapshot = await self.storage.snapshot(
-                        scope_path, max_directories=config["storage"]["max_cloud_folders"], use_cache=True,
+                    snapshot = await self._snapshot_with_progress(
+                        task_id, scope_path, config["storage"]["max_cloud_folders"], use_cache=True,
                     )
                     scoped_files, scoped_ids, scoped_dirs, scoped_dir_ids = self._cloud_snapshot_scope(snapshot)
                     prefix = "" if parent == "." else parent + "/"
@@ -619,8 +679,13 @@ class SyncService:
                             cloud_directory_ids[prefix + rel] = scoped_dir_ids[rel]
                 self.db.log("INFO", f"增量比对仅读取本地变化涉及的 {len(parents)} 个云端目录")
             else:
-                snapshot = await self.storage.snapshot(
-                    target_path, max_directories=config["storage"]["max_cloud_folders"], use_cache=not refresh_snapshot,
+                self._compare_progress = {
+                    "task_id": task_id, "progress": 38.0, "progress_done": 0,
+                    "progress_total": 0, "phase": "读取云端目录",
+                }
+                self.db.update_compare_progress(task_id, 38, "读取云端目录")
+                snapshot = await self._snapshot_with_progress(
+                    task_id, target_path, config["storage"]["max_cloud_folders"], use_cache=not refresh_snapshot,
                 )
                 raw_files = snapshot.get("files")
                 raw_directories = snapshot.get("directories")
@@ -734,6 +799,7 @@ class SyncService:
             self.db.update_compare_task(
                 task_id, status="failed", finished_at=now(), scanned=scanned_count,
                 changed_files=len(changed_files), deleted=len(deleted_present), message=message,
+                phase="比对失败",
             )
             self.db.log("ERROR", f"目录比对失败：{message}")
             compare_result["deferred"] = message
@@ -743,6 +809,7 @@ class SyncService:
             self.db.update_compare_task(
                 task_id, status="failed", finished_at=now(), scanned=scanned_count,
                 changed_files=len(changed_files), deleted=len(deleted_present), message=message,
+                phase="比对失败",
             )
             self.db.log("ERROR", f"目录比对失败：{message}")
             compare_result["deferred"] = message

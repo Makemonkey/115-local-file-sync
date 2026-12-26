@@ -208,6 +208,8 @@ func (s *service) handleV1(w http.ResponseWriter, r *http.Request) {
 		s.handleCloudList(w, r)
 	case r.URL.Path == "/v1/snapshot" && r.Method == http.MethodGet:
 		s.handleCloudList(w, r)
+	case r.URL.Path == "/v1/cloud-progress" && r.Method == http.MethodGet:
+		writeJSON(w, http.StatusOK, s.cloud.cloudListProgress(r.URL.Query().Get("id")))
 	case r.URL.Path == "/v1/local-browse" && r.Method == http.MethodGet:
 		s.handleLocalBrowse(w, r)
 	case r.URL.Path == "/v1/scan" && r.Method == http.MethodPost:
@@ -374,7 +376,7 @@ func (s *service) handleCloudList(w http.ResponseWriter, r *http.Request) {
 		}
 		maxDirectories = parsed
 	}
-	result, err := s.cloud.cloudList(r.Context(), root, maxDirectories)
+	result, err := s.cloud.cloudListWithProgress(r.Context(), root, maxDirectories, r.URL.Query().Get("progress_id"))
 	if err != nil {
 		writeUpstreamError(w, r, err)
 		return
@@ -389,6 +391,7 @@ func (s *service) handleScan(w http.ResponseWriter, r *http.Request) {
 		IncludeExtensions  []string `json:"include_extensions"`
 		SourceSubdir       string   `json:"source_subdir"`
 		Incremental        bool     `json:"incremental"`
+		ProgressID         string   `json:"progress_id"`
 	}
 	if !decodeJSON(w, r, &body) {
 		return
@@ -419,7 +422,7 @@ func (s *service) handleScan(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		files, directories, disk, truncated := scanSource(r.Context(), root, body.ExcludeExtensions, body.ExcludeDirKeywords, body.IncludeExtensions, s.cloud)
+		files, directories, disk, truncated := scanSourceWithProgress(r.Context(), root, body.ExcludeExtensions, body.ExcludeDirKeywords, body.IncludeExtensions, s.cloud, body.ProgressID)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"files":         files,
 			"directories":   directories,
@@ -432,7 +435,7 @@ func (s *service) handleScan(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	files, directories, disk, truncated := scanSource(r.Context(), root, body.ExcludeExtensions, body.ExcludeDirKeywords, body.IncludeExtensions, s.cloud)
+	files, directories, disk, truncated := scanSourceWithProgress(r.Context(), root, body.ExcludeExtensions, body.ExcludeDirKeywords, body.IncludeExtensions, s.cloud, body.ProgressID)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"files":         files,
 		"directories":   directories,

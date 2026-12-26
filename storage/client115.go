@@ -152,6 +152,22 @@ type cloudClient struct {
 
 	pathMu     sync.Mutex
 	mutationMu sync.Mutex
+
+	progressMu sync.Mutex
+	progresses map[string]*cloudListProgress
+}
+
+type cloudListProgress struct {
+	Directories int                 `json:"directories"`
+	Files       int                 `json:"files"`
+	Pending     int                 `json:"pending"`
+	Running     bool                `json:"running"`
+	LivePaths   []cloudProgressItem `json:"live_paths"`
+}
+
+type cloudProgressItem struct {
+	Kind string `json:"kind"`
+	Path string `json:"path"`
 }
 
 type listCacheEntry struct {

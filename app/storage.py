@@ -189,6 +189,7 @@ class StorageClient:
         source_subdir: str = "/",
         include_extensions: list[str] | None = None,
         incremental: bool = False,
+        progress_id: str = "",
     ) -> dict[str, Any]:
         payload = await self._request(
             "POST", "/v1/scan",
@@ -198,6 +199,7 @@ class StorageClient:
                 "include_extensions": include_extensions or [],
                 "source_subdir": source_subdir,
                 "incremental": bool(incremental),
+                "progress_id": str(progress_id),
             },
             timeout=max(self.db.get_config()["limits"]["request_timeout_seconds"], 300),
             required=("files", "disk"),
@@ -319,7 +321,9 @@ class StorageClient:
     def invalidate_snapshot(self) -> None:
         self._snapshot_cache.clear()
 
-    async def snapshot(self, target_path: str = "/", *, max_directories: int = 10000, use_cache: bool = True) -> dict[str, Any]:
+    async def snapshot(
+        self, target_path: str = "/", *, max_directories: int = 10000, use_cache: bool = True, progress_id: str = "",
+    ) -> dict[str, Any]:
         key = (normalize_target_path(target_path), int(max_directories))
         ttl = float(self.db.get_config()["storage"].get("snapshot_ttl_seconds", 300) or 0)
         if use_cache and ttl > 0:
@@ -327,15 +331,21 @@ class StorageClient:
                 cached = self._snapshot_cache.get(key)
                 if cached and time.monotonic() - cached[0] < ttl:
                     return cached[1]
+        params: dict[str, Any] = {"path": key[0], "max_directories": key[1]}
+        if progress_id:
+            params["progress_id"] = progress_id
         result = await self._request(
             "GET", "/v1/cloud-list",
-            params={"path": key[0], "max_directories": key[1]},
+            params=params,
             timeout=max(self.db.get_config()["limits"]["request_timeout_seconds"], 1800),
         )
         if ttl > 0:
             async with self._snapshot_lock:
                 self._snapshot_cache[key] = (time.monotonic(), result)
         return result
+
+    async def snapshot_progress(self, progress_id: str) -> dict[str, Any]:
+        return await self._request("GET", "/v1/cloud-progress", params={"id": progress_id}, record=False, timeout=5)
 
     async def rename_file(self, file_id: str, target_path: str) -> dict[str, Any]:
         try:

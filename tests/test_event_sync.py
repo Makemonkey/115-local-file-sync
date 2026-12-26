@@ -140,6 +140,38 @@ class EventSyncTests(unittest.IsolatedAsyncioTestCase):
         self.service.run_compare.assert_not_awaited()
         await self.service.close()
 
+    async def test_snapshot_streams_cloud_progress(self):
+        polls = 0
+        seen_phase = []
+
+        async def snapshot(path, **kwargs):
+            await asyncio.sleep(1.05)
+            return {"files": [], "directories": []}
+
+        async def snapshot_progress(progress_id):
+            nonlocal polls
+            polls += 1
+            return {
+                "directories": polls, "files": polls * 2, "pending": 3, "running": True,
+                "live_paths": [{"kind": "云端文件", "path": f"/Video/test-{polls}.mp4"}],
+            }
+
+        original_update = self.db.update_compare_progress
+
+        def capture(task_id, progress, phase):
+            seen_phase.append((progress, phase))
+            return original_update(task_id, progress, phase)
+
+        self.storage.snapshot = snapshot
+        self.storage.snapshot_progress = snapshot_progress
+        self.db.update_compare_progress = capture
+        result = await self.service._snapshot_with_progress(1, "/", 100, use_cache=False)
+        self.assertEqual(result["files"], [])
+        self.assertGreaterEqual(polls, 1)
+        self.assertTrue(any("读取云端目录" in phase for _, phase in seen_phase))
+        self.assertTrue(self.service._compare_progress["current_path"].startswith("/Video/test-"))
+        self.assertEqual(self.service._compare_progress["live_paths"][0]["kind"], "云端文件")
+
     async def test_idle_upload_worker_yields_with_empty_queue(self):
         self.service._pending_full = False
         self.service.run_cycle = AsyncMock()

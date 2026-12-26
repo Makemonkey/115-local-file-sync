@@ -356,8 +356,15 @@ func (s *localWatchState) watch(ctx context.Context, root string, afterVersion i
 }
 
 func scanSource(ctx context.Context, root string, excludeExtensions, excludeDirKeywords, includeExtensions []string, cache *cloudClient) ([]scanFile, []scanDirectory, map[string]any, bool) {
+	return scanSourceWithProgress(ctx, root, excludeExtensions, excludeDirKeywords, includeExtensions, cache, "")
+}
+
+func scanSourceWithProgress(ctx context.Context, root string, excludeExtensions, excludeDirKeywords, includeExtensions []string, cache *cloudClient, progressID string) ([]scanFile, []scanDirectory, map[string]any, bool) {
 	filter := buildScanFilter(excludeExtensions, excludeDirKeywords, includeExtensions)
 	localWatch.ensureWatcher(root)
+	if progressID != "" && cache != nil {
+		cache.setCloudListProgress(progressID, 0, 0, 0, true, []cloudProgressItem{{Kind: "本地目录", Path: "."}})
+	}
 	disk, _ := sourceDisk(root)
 	files := make([]scanFile, 0)
 	directories := make([]scanDirectory, 0)
@@ -388,6 +395,9 @@ func scanSource(ctx context.Context, root string, excludeExtensions, excludeDirK
 			return nil
 		}
 		if entry.IsDir() {
+			if progressID != "" {
+				cache.setCloudListProgress(progressID, len(directories), len(files), 0, true, []cloudProgressItem{{Kind: "本地目录", Path: filepath.ToSlash(relative)}})
+			}
 			if filter.dirExcluded(name) {
 				return filepath.SkipDir
 			}
@@ -396,6 +406,9 @@ func scanSource(ctx context.Context, root string, excludeExtensions, excludeDirK
 		}
 		if !filter.fileAllowed(name) {
 			return nil
+		}
+		if progressID != "" {
+			cache.setCloudListProgress(progressID, len(directories), len(files), 0, true, []cloudProgressItem{{Kind: "本地文件", Path: filepath.ToSlash(relative)}})
 		}
 		info, err := entry.Info()
 		if err != nil || !info.Mode().IsRegular() {

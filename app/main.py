@@ -432,6 +432,7 @@ async def compare_tasks(limit: int = Query(default=50, ge=1, le=500)):
         "items": db.compare_tasks(limit),
         "running": sync.compare_busy,
         "queued": sync.compare_queued,
+        "progress": sync.stats().get("compare", {}).get("last"),
     }
 
 
