@@ -41,7 +41,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "watch_enabled": True,
         "auto_reconcile": True,
         "auto_upload": True,
-        "full_scan_hours": 24,
+        "full_scan_hours": 0,
         "event_debounce_seconds": 3,
     },
     "limits": {

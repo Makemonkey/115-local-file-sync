@@ -356,10 +356,14 @@ func (s *localWatchState) watch(ctx context.Context, root string, afterVersion i
 }
 
 func scanSource(ctx context.Context, root string, excludeExtensions, excludeDirKeywords, includeExtensions []string, cache *cloudClient) ([]scanFile, []scanDirectory, map[string]any, bool) {
-	return scanSourceWithProgress(ctx, root, excludeExtensions, excludeDirKeywords, includeExtensions, cache, "")
+	return scanSourceWithProgress(ctx, root, excludeExtensions, excludeDirKeywords, includeExtensions, cache, "", nil)
 }
 
-func scanSourceWithProgress(ctx context.Context, root string, excludeExtensions, excludeDirKeywords, includeExtensions []string, cache *cloudClient, progressID string) ([]scanFile, []scanDirectory, map[string]any, bool) {
+func scanSourceWithProgress(ctx context.Context, root string, excludeExtensions, excludeDirKeywords, includeExtensions []string, cache *cloudClient, progressID string, paths []string) ([]scanFile, []scanDirectory, map[string]any, bool) {
+	return scanSourcePathsWithProgress(ctx, root, excludeExtensions, excludeDirKeywords, includeExtensions, cache, progressID, paths)
+}
+
+func scanSourcePathsWithProgress(ctx context.Context, root string, excludeExtensions, excludeDirKeywords, includeExtensions []string, cache *cloudClient, progressID string, paths []string) ([]scanFile, []scanDirectory, map[string]any, bool) {
 	filter := buildScanFilter(excludeExtensions, excludeDirKeywords, includeExtensions)
 	localWatch.ensureWatcher(root)
 	if progressID != "" && cache != nil {
@@ -369,6 +373,13 @@ func scanSourceWithProgress(ctx context.Context, root string, excludeExtensions,
 	files := make([]scanFile, 0)
 	directories := make([]scanDirectory, 0)
 	truncated := false
+	selected := map[string]bool{}
+	for _, path := range paths {
+		clean := strings.Trim(filepath.ToSlash(filepath.Clean(path)), "/")
+		if clean != "." && clean != "" {
+			selected[clean] = true
+		}
+	}
 	_ = filepath.WalkDir(root, func(filePath string, entry os.DirEntry, walkErr error) error {
 		if ctx.Err() != nil {
 			return filepath.SkipAll
@@ -394,21 +405,30 @@ func scanSourceWithProgress(ctx context.Context, root string, excludeExtensions,
 		if entry.Type()&os.ModeSymlink != 0 || entry.Type()&os.ModeNamedPipe != 0 || entry.Type()&os.ModeSocket != 0 || entry.Type()&os.ModeDevice != 0 {
 			return nil
 		}
-		if entry.IsDir() {
-			if progressID != "" {
-				cache.setCloudListProgress(progressID, len(directories), len(files), 0, true, []cloudProgressItem{{Kind: "本地目录", Path: filepath.ToSlash(relative)}})
+		keep := len(selected) == 0
+		if !keep {
+			for selectedPath := range selected {
+				if relative == selectedPath || strings.HasPrefix(relative, selectedPath+"/") || (entry.IsDir() && strings.HasPrefix(selectedPath, relative+"/")) {
+					keep = true
+					break
+				}
 			}
-			if filter.dirExcluded(name) {
+		}
+		if entry.IsDir() {
+			if filter.dirExcluded(name) || !keep {
 				return filepath.SkipDir
+			}
+			if progressID != "" && cache != nil {
+				cache.setCloudListProgress(progressID, len(directories), len(files), 0, true, []cloudProgressItem{{Kind: "本地目录", Path: relative}})
 			}
 			directories = append(directories, scanDirectory{RelPath: relative})
 			return nil
 		}
-		if !filter.fileAllowed(name) {
+		if !keep || !filter.fileAllowed(name) {
 			return nil
 		}
-		if progressID != "" {
-			cache.setCloudListProgress(progressID, len(directories), len(files), 0, true, []cloudProgressItem{{Kind: "本地文件", Path: filepath.ToSlash(relative)}})
+		if progressID != "" && cache != nil {
+			cache.setCloudListProgress(progressID, len(directories), len(files), 0, true, []cloudProgressItem{{Kind: "本地文件", Path: relative}})
 		}
 		info, err := entry.Info()
 		if err != nil || !info.Mode().IsRegular() {
@@ -596,7 +616,10 @@ func scanSourceIncremental(ctx context.Context, root string, excludeExtensions, 
 		deletedList = append(deletedList, rel)
 	}
 	sort.Strings(deletedList)
-	return changedList, deletedList, false, truncated, true
+	if truncated {
+		return nil, nil, true, true, true
+	}
+	return changedList, deletedList, false, false, true
 }
 
 func ensureWithinRoot(root, target string) bool {

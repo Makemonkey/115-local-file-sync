@@ -40,6 +40,15 @@ class Database:
                     mtime REAL NOT NULL, sha1 TEXT NOT NULL DEFAULT '',
                     preid TEXT NOT NULL DEFAULT ''
                 );
+                CREATE TABLE IF NOT EXISTS cloud_files (
+                    target_path TEXT NOT NULL, target_cid TEXT NOT NULL, rel_path TEXT NOT NULL,
+                    size INTEGER NOT NULL, sha1 TEXT NOT NULL DEFAULT '', file_id TEXT NOT NULL DEFAULT '', snapshot_path TEXT NOT NULL DEFAULT '/',
+                    PRIMARY KEY(target_path,target_cid,rel_path)
+                );
+                CREATE TABLE IF NOT EXISTS cloud_directories (
+                    target_path TEXT NOT NULL, target_cid TEXT NOT NULL, rel_path TEXT NOT NULL,
+                    cloud_id TEXT NOT NULL DEFAULT '', PRIMARY KEY(target_path,target_cid,rel_path)
+                );
                 CREATE TABLE IF NOT EXISTS jobs (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     rel_path TEXT NOT NULL, target_cid TEXT NOT NULL,
@@ -97,6 +106,9 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_compare_directories_status ON compare_directories(status, rel_path);
                 """
             )
+            cloud_columns = {row["name"] for row in conn.execute("PRAGMA table_info(cloud_files)")}
+            if "snapshot_path" not in cloud_columns:
+                conn.execute("ALTER TABLE cloud_files ADD COLUMN snapshot_path TEXT NOT NULL DEFAULT '/'")
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(jobs)")}
             if "target_path" not in columns:
                 conn.execute("ALTER TABLE jobs ADD COLUMN target_path TEXT NOT NULL DEFAULT ''")
@@ -424,6 +436,55 @@ class Database:
         with self._lock, self.connect() as conn:
             row = conn.execute("SELECT uploads FROM counters WHERE day=?", (day,)).fetchone()
         return int(row["uploads"]) if row else 0
+
+    def cloud_baseline_ready(self, target_path: str, target_cid: str) -> bool:
+        key = f"cloud_baseline:{target_path}:{target_cid}"
+        with self._lock, self.connect() as conn:
+            row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        if row and row["value"] == "1":
+            return True
+        with self._lock, self.connect() as conn:
+            legacy = conn.execute("SELECT 1 FROM cloud_directories WHERE target_path=? AND target_cid=? LIMIT 1", (target_path, target_cid)).fetchone()
+            files = conn.execute("SELECT 1 FROM cloud_files WHERE target_path=? AND target_cid=? LIMIT 1", (target_path, target_cid)).fetchone()
+        return legacy is not None or files is not None
+
+    @staticmethod
+    def _cloud_rel(snapshot_path: str, item: dict[str, Any]) -> str:
+        from pathlib import PurePosixPath
+
+        base = PurePosixPath(snapshot_path.strip("/"))
+        rel = PurePosixPath(str(item.get("path") or item.get("rel_path") or "").strip("/"))
+        return (base / rel).as_posix() if str(base) != "." else rel.as_posix()
+
+    def replace_cloud_baseline(self, target_path: str, target_cid: str, snapshot_path: str, files: list[dict[str, Any]], directories: list[dict[str, Any]]) -> None:
+        with self.transaction() as conn:
+            conn.execute("DELETE FROM cloud_files WHERE target_path=? AND target_cid=?", (target_path, target_cid))
+            conn.execute("DELETE FROM cloud_directories WHERE target_path=? AND target_cid=?", (target_path, target_cid))
+            conn.executemany("INSERT INTO cloud_files(target_path,target_cid,rel_path,size,sha1,file_id,snapshot_path) VALUES(?,?,?,?,?,?,?)", [(target_path, target_cid, self._cloud_rel("", item), int(item.get("size") or 0), str(item.get("sha1") or ""), str(item.get("file_id") or item.get("fid") or ""), snapshot_path) for item in files])
+            conn.executemany("INSERT INTO cloud_directories(target_path,target_cid,rel_path,cloud_id) VALUES(?,?,?,?)", [(target_path, target_cid, self._cloud_rel("", item), str(item.get("cid") or item.get("id") or "")) for item in directories])
+            conn.execute("INSERT INTO meta(key,value) VALUES(?, '1') ON CONFLICT(key) DO UPDATE SET value='1'", (f"cloud_baseline:{target_path}:{target_cid}",))
+
+    def apply_cloud_directory(self, target_path: str, target_cid: str, snapshot_path: str, files: list[dict[str, Any]], directories: list[dict[str, Any]]) -> None:
+        from pathlib import PurePosixPath
+
+        scope_rel = PurePosixPath(snapshot_path.strip("/"))
+        prefix = "" if str(scope_rel) == "." else scope_rel.as_posix()
+        with self.transaction() as conn:
+            old_dirs = conn.execute("SELECT rel_path FROM cloud_directories WHERE target_path=? AND target_cid=?", (target_path, target_cid)).fetchall()
+            for row in old_dirs:
+                rel = str(row["rel_path"])
+                if (not prefix and rel) or rel == prefix or rel.startswith(prefix + "/"):
+                    conn.execute("DELETE FROM cloud_directories WHERE target_path=? AND target_cid=? AND rel_path=?", (target_path, target_cid, rel))
+            old_files = conn.execute("SELECT rel_path FROM cloud_files WHERE target_path=? AND target_cid=?", (target_path, target_cid)).fetchall()
+            for row in old_files:
+                rel = str(row["rel_path"])
+                if not prefix or rel == prefix or rel.startswith(prefix + "/"):
+                    conn.execute("DELETE FROM cloud_files WHERE target_path=? AND target_cid=? AND rel_path=?", (target_path, target_cid, rel))
+            conn.executemany("INSERT INTO cloud_files(target_path,target_cid,rel_path,size,sha1,file_id,snapshot_path) VALUES(?,?,?,?,?,?,?)", [(target_path, target_cid, self._cloud_rel(prefix, item), int(item.get("size") or 0), str(item.get("sha1") or ""), str(item.get("file_id") or item.get("fid") or ""), snapshot_path) for item in files])
+            if prefix:
+                conn.execute("INSERT OR REPLACE INTO cloud_directories(target_path,target_cid,rel_path,cloud_id) VALUES(?,?,?,?)", (target_path, target_cid, prefix, ""))
+            conn.executemany("INSERT INTO cloud_directories(target_path,target_cid,rel_path,cloud_id) VALUES(?,?,?,?)", [(target_path, target_cid, self._cloud_rel(prefix, item), str(item.get("cid") or item.get("id") or "")) for item in directories])
+            conn.execute("INSERT INTO meta(key,value) VALUES(?, '1') ON CONFLICT(key) DO UPDATE SET value='1'", (f"cloud_baseline:{target_path}:{target_cid}",))
 
     def all_files(self) -> list[dict[str, Any]]:
         with self._lock, self.connect() as conn:

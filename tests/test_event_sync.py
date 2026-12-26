@@ -64,6 +64,7 @@ class EventSyncTests(unittest.IsolatedAsyncioTestCase):
         self.tmp.cleanup()
 
     async def test_incremental_reads_only_changed_parent(self):
+        self.db.replace_cloud_baseline("/", "0", "/", [], [])
         self.storage.scan_result["files"] = [{"rel_path": "show/a.mp4", "size": 3, "mtime": 1, "sha1": "abc"}]
         self.storage.snapshots["/show"] = {"files": [{"path": "a.mp4", "size": 3, "sha1": "abc"}], "directories": []}
         result = await self.service.run_compare()
@@ -71,7 +72,17 @@ class EventSyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["todo"], 0)
         self.assertEqual(self.db.next_jobs("/"), [])
 
+    async def test_incremental_local_change_does_not_read_full_cloud_snapshot(self):
+        self.db.replace_cloud_baseline("/", "0", "/", [], [])
+        self.storage.scan_result["files"] = [{"rel_path": "show/a.mp4", "size": 3, "mtime": 1, "sha1": "abc"}]
+        self.storage.snapshots["/show"] = {"files": [{"path": "a.mp4", "size": 3, "sha1": "abc"}], "directories": []}
+        result = await self.service.run_compare()
+        self.assertEqual(self.storage.snapshot_calls, ["/show"])
+        self.assertNotIn("/", self.storage.snapshot_calls)
+        self.assertEqual(result["todo"], 0)
+
     async def test_incremental_duplicate_waits_for_full_calibration(self):
+        self.db.replace_cloud_baseline("/", "0", "/", [], [])
         self.storage.scan_result["files"] = [{"rel_path": "show/a.mp4", "size": 3, "mtime": 1, "sha1": "abc"}]
         self.storage.snapshots["/show"] = {"files": [{"path": "b.mp4", "size": 3, "sha1": "abc", "file_id": "9"}], "directories": []}
         result = await self.service.run_compare()
@@ -89,23 +100,48 @@ class EventSyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["changed"], False)
         self.assertEqual(self.db.next_jobs("/"), [])
 
-    async def test_local_delete_keeps_cloud_by_default(self):
+    async def test_local_delete_refreshes_old_parent_snapshot(self):
+        self.db.replace_cloud_baseline("/", "0", "/", [{"path": "show/a.mp4", "size": 3}], [])
         with self.db.transaction() as conn:
-            conn.execute("INSERT INTO files(rel_path,size,mtime,sha1,preid) VALUES('a.mp4',3,1,'abc','')")
-            conn.execute("INSERT INTO jobs(rel_path,target_cid,target_path,state,size,created_at,updated_at) VALUES('a.mp4','0','/','pending',3,'now','now')")
-        self.storage.scan_result["deleted"] = ["a.mp4"]
+            conn.execute("INSERT INTO files(rel_path,size,mtime,sha1,preid) VALUES('show/a.mp4',3,1,'abc','')")
+            conn.execute("INSERT INTO jobs(rel_path,target_cid,target_path,state,size,created_at,updated_at) VALUES('show/a.mp4','0','/','pending',3,'now','now')")
+        self.storage.scan_result["deleted"] = ["show/a.mp4"]
+        self.storage.snapshots["/show"] = {"files": [], "directories": []}
         result = await self.service.run_compare()
         self.assertEqual(self.storage.delete_calls, [])
-        self.assertEqual(self.storage.snapshot_calls, [])
+        self.assertEqual(self.storage.snapshot_calls, ["/show"])
         self.assertEqual(result["changed"], True)
-        self.assertIsNone(self.db.get_job("a.mp4", "/", "0"))
+        self.assertIsNone(self.db.get_job("show/a.mp4", "/", "0"))
+
+    async def test_watcher_recovery_updates_local_files_and_scopes_cloud_refresh(self):
+        self.db.replace_cloud_baseline("/", "0", "/", [], [])
+        with self.db.transaction() as conn:
+            conn.execute("INSERT INTO files(rel_path,size,mtime,sha1,preid) VALUES('gone/a.mp4',3,1,'abc','')")
+            conn.execute("INSERT INTO files(rel_path,size,mtime,sha1,preid) VALUES('same/c.mp4',5,1,'same','')")
+        self.storage.scan_result = {
+            "files": [
+                {"rel_path": "new/b.mp4", "size": 4, "mtime": 2, "sha1": "def"},
+                {"rel_path": "same/c.mp4", "size": 5, "mtime": 1, "sha1": "same"},
+            ],
+            "deleted": [], "disk": {}, "full": True, "full_required": True, "watcher_ready": True,
+        }
+        self.storage.snapshots["/gone"] = {"files": [], "directories": []}
+        self.storage.snapshots["/new"] = {"files": [{"path": "b.mp4", "size": 4, "sha1": "def"}], "directories": []}
+        await self.service.run_compare()
+        self.assertCountEqual(self.storage.snapshot_calls, ["/gone", "/new"])
+        self.assertEqual([item["rel_path"] for item in self.db.all_files()], ["new/b.mp4", "same/c.mp4"])
+        self.assertNotIn("/", self.storage.snapshot_calls)
+        self.assertNotIn("/same", self.storage.snapshot_calls)
 
     async def test_remote_delete_requires_opt_in(self):
         config = self.db.get_config()
         config["policies"]["remote_delete"] = True
         self.db.save_config(config)
+        self.db.replace_cloud_baseline("/", "0", "/", [{"path": "a.mp4", "size": 3}], [])
         with self.db.transaction() as conn:
             conn.execute("INSERT INTO files(rel_path,size,mtime,sha1,preid) VALUES('a.mp4',3,1,'abc','')")
+        self.storage.scan_result["deleted"] = ["a.mp4"]
+        self.storage.snapshots["/"] = {"files": [], "directories": []}
         self.storage.scan_result["deleted"] = ["a.mp4"]
         await self.service.run_compare()
         self.assertEqual(self.storage.delete_calls, [["/a.mp4"]])
@@ -201,11 +237,41 @@ class EventSyncTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_startup_requires_full_calibration(self):
         self.assertTrue(self.service._pending_full)
-        self.service._pending_full = False
-        self.service._last_full_scan_at = 0
-        config = self.db.get_config()
-        config["schedule"]["full_scan_hours"] = 0
-        self.assertFalse(self.service._full_scan_due(config["schedule"]))
+        self.assertEqual(self.db.get_config()["schedule"]["full_scan_hours"], 0)
+        self.assertFalse(self.db.cloud_baseline_ready("/", "0"))
+
+    def test_cloud_baseline_persists_even_when_snapshot_is_empty(self):
+        self.assertFalse(self.db.cloud_baseline_ready("/", "0"))
+        self.db.replace_cloud_baseline("/", "0", "/", [], [])
+        reopened = Database(self.tmp.name)
+        self.assertTrue(reopened.cloud_baseline_ready("/", "0"))
+        self.assertFalse(SyncService(reopened, self.storage, FakeMonitor())._pending_full)
+
+    def test_cloud_incremental_snapshot_replaces_only_exact_scope(self):
+        self.db.replace_cloud_baseline("/", "0", "/", [
+            {"path": "show/a.mp4", "size": 1, "sha1": "a"},
+            {"path": "showcase/b.mp4", "size": 2, "sha1": "b"},
+        ], [{"path": "show", "id": "1"}, {"path": "showcase", "id": "2"}])
+        self.db.apply_cloud_directory("/", "0", "/show", [], [])
+        with self.db.connect() as conn:
+            files = {row["rel_path"] for row in conn.execute("SELECT rel_path FROM cloud_files")}
+            directories = {row["rel_path"] for row in conn.execute("SELECT rel_path FROM cloud_directories")}
+        self.assertEqual(files, {"showcase/b.mp4"})
+        self.assertEqual(directories, {"show", "showcase"})
+
+    def test_cloud_incremental_scope_is_relative_to_target_root(self):
+        self.db.replace_cloud_baseline("/drive", "0", "/drive", [
+            {"path": "show/a.mp4", "size": 1, "sha1": "a"},
+            {"path": "showcase/b.mp4", "size": 2, "sha1": "b"},
+        ], [{"path": "show", "id": "1"}, {"path": "showcase", "id": "2"}])
+        self.db.apply_cloud_directory("/drive", "0", "show", [
+            {"path": "fresh.mp4", "size": 3, "sha1": "c"},
+        ], [{"path": "sub", "id": "9"}])
+        with self.db.connect() as conn:
+            files = {row["rel_path"] for row in conn.execute("SELECT rel_path FROM cloud_files WHERE target_path='/drive'")}
+            directories = {row["rel_path"] for row in conn.execute("SELECT rel_path FROM cloud_directories WHERE target_path='/drive'")}
+        self.assertEqual(files, {"show/fresh.mp4", "showcase/b.mp4"})
+        self.assertEqual(directories, {"show", "show/sub", "showcase"})
 
     def test_legacy_schedule_is_removed_and_upload_choice_preserved(self):
         config = self.db.get_config()

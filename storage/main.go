@@ -409,6 +409,16 @@ func (s *service) handleScan(w http.ResponseWriter, r *http.Request) {
 		changed, deleted, fullRequired, truncated, watcherReady := scanSourceIncremental(
 			r.Context(), root, body.ExcludeExtensions, body.ExcludeDirKeywords, body.IncludeExtensions, s.cloud,
 		)
+		if body.ProgressID != "" {
+			livePaths := make([]cloudProgressItem, 0, len(changed)+len(deleted))
+			for _, item := range changed {
+				livePaths = append(livePaths, cloudProgressItem{Kind: "本地文件", Path: filepath.ToSlash(item.RelPath)})
+			}
+			for _, rel := range deleted {
+				livePaths = append(livePaths, cloudProgressItem{Kind: "本地删除", Path: filepath.ToSlash(rel)})
+			}
+			s.cloud.setCloudListProgress(body.ProgressID, 0, len(changed), 0, true, livePaths)
+		}
 		if !fullRequired {
 			disk, _ := sourceDisk(root)
 			writeJSON(w, http.StatusOK, map[string]any{
@@ -422,7 +432,7 @@ func (s *service) handleScan(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		files, directories, disk, truncated := scanSourceWithProgress(r.Context(), root, body.ExcludeExtensions, body.ExcludeDirKeywords, body.IncludeExtensions, s.cloud, body.ProgressID)
+		files, directories, disk, truncated := scanSourceWithProgress(r.Context(), root, body.ExcludeExtensions, body.ExcludeDirKeywords, body.IncludeExtensions, s.cloud, body.ProgressID, nil)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"files":         files,
 			"directories":   directories,
@@ -431,11 +441,12 @@ func (s *service) handleScan(w http.ResponseWriter, r *http.Request) {
 			"full":          true,
 			"changed":       true,
 			"watcher_ready": watcherReady,
+			"full_required": fullRequired,
 			"truncated":     truncated,
 		})
 		return
 	}
-	files, directories, disk, truncated := scanSourceWithProgress(r.Context(), root, body.ExcludeExtensions, body.ExcludeDirKeywords, body.IncludeExtensions, s.cloud, body.ProgressID)
+	files, directories, disk, truncated := scanSourceWithProgress(r.Context(), root, body.ExcludeExtensions, body.ExcludeDirKeywords, body.IncludeExtensions, s.cloud, body.ProgressID, nil)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"files":         files,
 		"directories":   directories,

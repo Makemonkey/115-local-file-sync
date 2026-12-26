@@ -45,7 +45,6 @@ class SyncService:
         self.active_job_id: int | None = None
         self._active_job: dict[str, Any] | None = None
         self._cancel_tasks: set[asyncio.Task] = set()
-        self._last_full_scan_at = float(self.db.get_meta("last_full_scan_at", 0) or 0)
         self._watcher_ready = False
         self.compare_trigger = asyncio.Event()
         self.compare_busy = False
@@ -55,13 +54,18 @@ class SyncService:
         self._budget_resume = False
         self.compare_task_id: int | None = None
         self.compare_worker: asyncio.Task | None = None
+        self._watch_full_required = False
+        self._last_full_scan_at = float(self.db.get_meta("last_full_scan_at", 0) or 0)
         self._compare_progress: dict[str, Any] | None = None
         self._next_upload_at = 0.0
         self._manual_upload = False
         self._watch_version = 0
         self._watch_ready = False
         self._pending_changes = False
-        self._pending_full = True
+        storage_config = self.db.get_config()["storage"]
+        self._pending_full = not self.db.cloud_baseline_ready(
+            normalize_target_path(storage_config["target_path"]), str(storage_config.get("target_cid") or "0"),
+        )
         self._debounce_until = 0.0
 
     async def start(self) -> None:
@@ -226,10 +230,6 @@ class SyncService:
                 self.db.log("ERROR", f"同步调度器异常：{self.storage.sanitize(exc)}")
                 await asyncio.sleep(max(10, self.monitor.suggested_interval()))
 
-    def _full_scan_due(self, schedule: dict[str, Any]) -> bool:
-        hours = int(schedule.get("full_scan_hours", 24) or 0)
-        return hours > 0 and (self._last_full_scan_at <= 0 or time.time() - self._last_full_scan_at >= hours * 3600)
-
     async def _watch_notice(self, timeout: float) -> dict[str, Any] | None:
         timeout = max(0.1, timeout)
         watch_task = asyncio.create_task(self.storage.watch(after_version=self._watch_version, timeout=25))
@@ -254,11 +254,25 @@ class SyncService:
             except asyncio.TimeoutError:
                 pass
 
+    def _full_scan_due(self, schedule: dict[str, Any]) -> bool:
+        hours = max(0, int(schedule.get("full_scan_hours") or 0))
+        if not hours:
+            return False
+        target_path = normalize_target_path(self.db.get_config()["storage"]["target_path"])
+        target_cid = self.db.get_config()["storage"]["target_cid"]
+        if not self.db.cloud_baseline_ready(target_path, target_cid):
+            return True
+        if not self._last_full_scan_at:
+            self._last_full_scan_at = float(self.db.get_meta(f"cloud_baseline_time:{target_path}:{target_cid}", 0) or 0)
+        return time.time() - self._last_full_scan_at >= hours * 3600
+
     async def _compare_loop(self) -> None:
         while True:
             try:
                 config = self.db.get_config()
                 schedule = config["schedule"]
+                if self._full_scan_due(schedule):
+                    self._pending_full = True
                 manual = self.compare_trigger.is_set()
                 if manual:
                     self.compare_trigger.clear()
@@ -270,8 +284,6 @@ class SyncService:
                     await asyncio.sleep(0.5)
                 self.compare_queued = False
                 if not manual:
-                    if self._full_scan_due(schedule):
-                        self._pending_full = True
                     if schedule.get("watch_enabled", True):
                         while not self._pending_full and not self.compare_queued:
                             debounce = max(1, int(schedule.get("event_debounce_seconds", 3) or 3))
@@ -288,6 +300,8 @@ class SyncService:
                                 self._watch_ready = bool(notice.get("watcher_ready"))
                                 if notice.get("full_required") or not self._watch_ready:
                                     self._pending_full = True
+                                    self._watch_full_required = True
+                                    self._debounce_until = time.monotonic()
                                     break
                                 if notice.get("paths"):
                                     self._pending_changes = True
@@ -295,9 +309,7 @@ class SyncService:
                             if self._pending_changes and time.monotonic() >= self._debounce_until:
                                 break
                     elif not self._pending_full and not self._pending_changes and not self.compare_queued:
-                        hours = int(schedule.get("full_scan_hours", 24) or 0)
-                        wait_seconds = 86400.0 if hours <= 0 else max(1.0, min(3600.0, hours * 3600 - (time.time() - self._last_full_scan_at)))
-                        await self._wait_for_compare_notice(wait_seconds)
+                        await self._wait_for_compare_notice(25.0)
                         continue
                 if self._watch_version <= 0 and schedule.get("watch_enabled", True):
                     notice = await self._watch_notice(1.0)
@@ -306,14 +318,23 @@ class SyncService:
                         self._watch_ready = bool(notice.get("watcher_ready"))
                         if notice.get("full_required") or not self._watch_ready:
                             self._pending_full = True
+                            self._watch_full_required = True
+                            self._debounce_until = time.monotonic()
                     if self.compare_trigger.is_set():
                         manual = True
                         self.compare_trigger.clear()
-                full = bool(self._pending_full or self.compare_full)
+                scheduled_full = self._full_scan_due(schedule)
+                refresh_snapshot = bool(self.compare_full or scheduled_full or (self._pending_full and not self._watch_full_required))
+                full = bool(self._pending_full or self.compare_full or self._watch_full_required or scheduled_full)
                 compare_result = await self.run_compare(
-                    manual=manual, refresh_snapshot=full, _reconcile_pass=self._reconcile_followup,
+                    manual=manual, refresh_snapshot=refresh_snapshot,
+                    _reconcile_pass=self._reconcile_followup,
                 )
                 if compare_result.get("error"):
+                    await self._wait_for_compare_notice(max(10, self.monitor.suggested_interval()))
+                    continue
+                if compare_result.get("deferred") and compare_result.get("deferred") != "request_budget":
+                    self.db.log("WARNING", f"完整校准未完成，将在下次触发时重试：{compare_result['deferred']}")
                     await self._wait_for_compare_notice(max(10, self.monitor.suggested_interval()))
                     continue
                 if compare_result.get("deferred") == "request_budget":
@@ -321,6 +342,12 @@ class SyncService:
                     continue
                 self._pending_full = False
                 self._pending_changes = False
+                self._watch_full_required = False
+                if refresh_snapshot and not compare_result.get("error") and not compare_result.get("deferred"):
+                    target_path = normalize_target_path(self.db.get_config()["storage"]["target_path"])
+                    target_cid = self.db.get_config()["storage"]["target_cid"]
+                    self._last_full_scan_at = time.time()
+                    self.db.set_meta(f"cloud_baseline_time:{target_path}:{target_cid}", self._last_full_scan_at)
                 self.compare_full = False
                 self._reconcile_followup = False
                 schedule = self.db.get_config()["schedule"]
@@ -468,10 +495,7 @@ class SyncService:
         target_path = normalize_target_path(config["storage"]["target_path"])
         target_cid = config["storage"]["target_cid"]
         incremental_enabled = bool(config["storage"].get("incremental_enabled", True))
-        full_scan_hours = int(schedule.get("full_scan_hours") or 0)
-        force_full = refresh_snapshot or not incremental_enabled or self._last_full_scan_at <= 0 or (
-            full_scan_hours > 0 and time.time() - self._last_full_scan_at >= full_scan_hours * 3600
-        )
+        force_full = refresh_snapshot or not incremental_enabled or not self.db.cloud_baseline_ready(target_path, target_cid)
         wait_seconds = self.monitor.budget.wait_seconds()
         if wait_seconds > 0:
             self.db.log("INFO", f"目录比对等待统一请求预算释放，约 {int(wait_seconds)} 秒")
@@ -550,7 +574,10 @@ class SyncService:
                 self._compare_progress = None
             return {"changed": False, "plan_needed": False, "deferred": "", "error": message}
         self._watcher_ready = bool(result.get("watcher_ready", False))
+        if bool(result.get("truncated")) and bool(result.get("full", True)):
+            return {"changed": False, "plan_needed": False, "deferred": "本地扫描不完整，请检查挂载权限或扫描路径后重试"}
         is_full = bool(result.get("full", True))
+        watcher_recovery = bool(result.get("full_required"))
         scan_directories: set[str] = set()
         if is_full and isinstance(result.get("directories"), list):
             for item in result["directories"]:
@@ -560,7 +587,28 @@ class SyncService:
                     continue
                 scan_directories.add(rel)
         changed_files = self._normalize_scan_files(result.get("files"))
-        if not is_full and changed_files:
+        recovery_scope_rels: set[str] = set()
+        recovery_deleted: list[str] = []
+        if watcher_recovery:
+            if changed_files:
+                changed_files, filtered_count = self._select_files(changed_files, config)
+                if filtered_count:
+                    self.db.log("INFO", f"同步规则过滤了 {filtered_count} 个本地文件，不参与恢复比对")
+            old_map = {
+                item["rel_path"]: (int(item["size"]), float(item["mtime"]), str(item.get("sha1") or ""))
+                for item in self.db.all_files()
+            }
+            new_map = {
+                item["rel_path"]: (int(item["size"]), float(item["mtime"]), str(item.get("sha1") or ""))
+                for item in changed_files
+            }
+            changed_files = [
+                item for item in changed_files
+                if old_map.get(item["rel_path"]) != new_map[item["rel_path"]]
+            ]
+            recovery_deleted = sorted(set(old_map) - set(new_map))
+            recovery_scope_rels = {item["rel_path"] for item in changed_files} | set(recovery_deleted)
+        elif not is_full and changed_files:
             changed_files, filtered_count = self._select_files(changed_files, config)
             if filtered_count:
                 self.db.log("INFO", f"同步规则过滤了 {filtered_count} 个本地变化，不访问云端")
@@ -568,26 +616,27 @@ class SyncService:
         deleted_paths = [normalize_path(str(item)) for item in raw_deleted if str(item).strip()] if not is_full else []
         local_changed = False
         deleted_present: list[str] = []
-        if is_full:
+        if is_full and not watcher_recovery:
             local_changed = self.db.replace_files(changed_files, target_path)
-            if force_full:
-                self._last_full_scan_at = time.time()
-                self.db.set_meta("last_full_scan_at", self._last_full_scan_at)
             plan_needed = bool(force_full or local_changed)
             scanned_count = len(changed_files)
         else:
+            if watcher_recovery:
+                deleted_paths = recovery_deleted
             local_changed, deleted_present = self.db.apply_file_changes(changed_files, deleted_paths, target_path)
+            if watcher_recovery:
+                is_full = False
             if deleted_present:
                 with self.db.transaction() as conn:
                     conn.executemany("DELETE FROM compare_items WHERE rel_path=?", [(rel,) for rel in deleted_present])
-            plan_needed = bool(changed_files)
+            plan_needed = bool(changed_files or deleted_present)
             scanned_count = self.db.total_files()
             if changed_files:
                 self.db.log("INFO", f"增量扫描发现变化：新增或修改 {len(changed_files)} 个，本地删除 {len(deleted_present)} 个")
             elif deleted_present:
                 self.db.log("INFO", f"增量扫描发现本地删除：{len(deleted_present)} 个文件已从待上传队列移除")
-        record_needed = bool(force_full or manual or local_changed)
-        if not record_needed:
+        record_needed = bool(force_full or manual or local_changed or deleted_present)
+        if not record_needed and not deleted_present:
             return {
                 "changed": False,
                 "plan_needed": False,
@@ -618,7 +667,7 @@ class SyncService:
             "compare_task_id": task_id,
         }
         try:
-            if deleted_present and not plan_needed and config["policies"]["remote_delete"] and not config["advanced"]["dry_run"]:
+            if deleted_present and config["policies"]["remote_delete"] and not config["advanced"]["dry_run"]:
                 preserve = config["storage"]["preserve_tree"]
                 delete_targets = sorted({
                     join_target_path(target_path, rel if preserve else PurePosixPath(rel).name)
@@ -630,7 +679,7 @@ class SyncService:
                     self.db.log("WARNING", f"删除规则生效：本地已删除 {len(deleted_present)} 个文件，已同步删除云端副本 {deleted_count} 个")
                 except CloudError as exc:
                     self.db.log("WARNING", f"增量删除云端文件延后：{self.storage.sanitize(exc)}")
-            if not plan_needed:
+            if not plan_needed and incremental_scope:
                 message = f"增量比对完成：本地删除 {len(deleted_present)} 个，未发现新增或修改"
                 self.db.update_compare_task(
                     task_id, status="completed", finished_at=now(), scanned=scanned_count,
@@ -651,14 +700,15 @@ class SyncService:
                 compare_result["deferred"] = deferred
                 return compare_result
             all_local = self.db.all_files()
-            incremental_scope = bool(not is_full and changed_files and config["storage"]["preserve_tree"])
+            scope_rels = recovery_scope_rels | {item["rel_path"] for item in changed_files} | set(deleted_present)
+            incremental_scope = bool(not is_full and scope_rels and config["storage"]["preserve_tree"])
             local = all_local
             cloud_files: dict[str, tuple[int, str]] = {}
             cloud_ids: dict[str, str] = {}
             cloud_directories: set[str] = set()
             cloud_directory_ids: dict[str, str] = {}
             if incremental_scope:
-                changed_rels = {item["rel_path"] for item in changed_files}
+                changed_rels = scope_rels
                 local = [item for item in all_local if item["rel_path"] in changed_rels]
                 parents = sorted({str(PurePosixPath(rel).parent) for rel in changed_rels})
                 for parent in parents:
@@ -666,8 +716,13 @@ class SyncService:
                     snapshot = await self._snapshot_with_progress(
                         task_id, scope_path, config["storage"]["max_cloud_folders"], use_cache=True,
                     )
+                    if bool(snapshot.get("truncated")):
+                        raise CloudError(f"云端目录 {parent} 快照不完整，未更新持久基线；请提高目录上限后重新校准")
                     scoped_files, scoped_ids, scoped_dirs, scoped_dir_ids = self._cloud_snapshot_scope(snapshot)
+                    self.db.apply_cloud_directory(target_path, target_cid, parent, snapshot.get("files") or [], snapshot.get("directories") or [])
                     prefix = "" if parent == "." else parent + "/"
+                    if parent != ".":
+                        cloud_directories.add(parent)
                     for rel, meta in scoped_files.items():
                         full_rel = prefix + rel
                         cloud_files[full_rel] = meta
@@ -691,6 +746,8 @@ class SyncService:
                 raw_directories = snapshot.get("directories")
                 if not isinstance(raw_files, list) or not isinstance(raw_directories, list):
                     raise CloudError("storage 云端快照响应格式异常")
+                if bool(snapshot.get("truncated")):
+                    raise CloudError("云端快照达到目录数量上限，未更新持久基线；请提高上限后重新完整校准")
                 for item in raw_files:
                     if not isinstance(item, dict):
                         continue
@@ -711,6 +768,9 @@ class SyncService:
                     folder_id = str(item.get("id") or "")
                     if folder_id:
                         cloud_directory_ids[rel] = folder_id
+                self.db.replace_cloud_baseline(target_path, target_cid, str(snapshot.get("path") or target_path), raw_files, raw_directories)
+                self._last_full_scan_at = time.time()
+                self.db.set_meta(f"cloud_baseline_time:{target_path}:{target_cid}", self._last_full_scan_at)
             local_directories = set(scan_directories)
             for item in local:
                 for parent in PurePosixPath(item["rel_path"]).parents:

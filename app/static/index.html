@@ -520,7 +520,7 @@ body.rail-collapsed .rail-fab{display:inline-flex}
     storage: { local_root: '/', target_path: '/', target_cid: '0', preserve_tree: true, cloud_page_size: 500, max_cloud_folders: 10000, incremental_enabled: true, snapshot_ttl_seconds: 300 },
     filters: { exclude_extensions: ['.tmp', '.partial', '.crdownload'], exclude_dir_keywords: ['@eaDir', '@SynoResource', '#recycle'], include_extensions: ['.mp4', '.mkv', '.avi', '.mov', '.wmv', '.flv', '.ts', '.m2ts', '.mts', '.rmvb', '.rm', '.webm', '.m4v', '.mpg', '.mpeg', '.vob', '.iso', '.3gp', '.f4v', '.asf', '.tp', '.trp'], include_paths: [], min_file_size_mb: 0, max_file_size_mb: 0, min_age_minutes: 0 },
     policies: { overwrite_policy: 'skip', remote_delete: false },
-    schedule: { watch_enabled: true, auto_reconcile: true, auto_upload: true, full_scan_hours: 24, event_debounce_seconds: 3 },
+    schedule: { watch_enabled: true, auto_reconcile: true, auto_upload: true, full_scan_hours: 0, event_debounce_seconds: 3 },
     limits: { min_interval_seconds: 30, jitter_seconds: 30, max_uploads_per_run: 0, max_uploads_per_day: 0, retry_max: 3, request_timeout_seconds: 30, api_interval_seconds: 1 },
     auth: { client_id_pool: ['100195161', '100195159', '100195157'], poll_interval_seconds: 2 },
     advanced: { part_size_mb: 20, hash_chunk_mb: 8, stage_before_upload: false, dry_run: false, log_level: 'INFO' },
@@ -538,7 +538,7 @@ body.rail-collapsed .rail-fab{display:inline-flex}
     'schedule.watch_enabled': ['启用本地文件变化监听', 'boolean', '默认开启；事件去抖后处理本地新增、修改、删除与文件移动，监听不可用时回退全量扫描'],
     'schedule.auto_reconcile': ['启用自动整理', 'boolean', '默认开启；仅在 size+SHA1 一致且候选唯一、目标无冲突时整理云端文件路径，不自动删除云端文件'],
     'schedule.auto_upload': ['启用自动上传', 'boolean', '默认开启；关闭后只更新待上传队列，不自动消费队列，只能手动开始同步'],
-    'schedule.full_scan_hours': ['每天完整校准间隔（小时）', 'number', '默认 24 小时，范围 0–720；0 表示禁用定期校准，手动“完整校准”始终可用'],
+    'schedule.full_scan_hours': ['定期完整校准间隔（小时）', 'number', '默认关闭；设为 1–720 小时启用，手动“完整校准”始终可用'],
     'schedule.event_debounce_seconds': ['事件去抖时间（秒）', 'number', '默认 3 秒，范围 1–60；合并短时间内的连续文件变化后统一处理'],
     max_uploads_per_run: ['单次运行上传上限', 'number', '0 表示不限制；可用来限制一次连续运行最多上传多少个文件'], max_uploads_per_day: ['每日上传上限', 'number', '0 表示不限制'], retry_max: ['最大重试次数', 'number', '失败或冲突任务的自动重试次数'], request_timeout_seconds: ['请求超时（秒）', 'number', '单个 API 请求的超时时间，5–600'], api_interval_seconds: ['API 调用间隔（秒）', 'number', '云端接口调用之间的最小间隔'],
     client_id_pool: ['AppID 候选池', 'array', '每行一个数字 AppID，授权时可按顺序选择'], poll_interval_seconds: ['授权轮询间隔（秒）', 'number', '设备授权状态检查间隔，1–30'],
@@ -1156,10 +1156,10 @@ body.rail-collapsed .rail-fab{display:inline-flex}
     addRow('自动整理', autoReconcile ? '已开启' : '未开启', autoReconcile ? 'good' : '', 'size+SHA1 一致且候选唯一、目标无冲突时整理云端文件路径；有歧义暂停为冲突');
     addRow('自动上传', autoUpload ? '已开启' : '未开启（仅更新队列）', autoUpload ? 'good' : '', autoUpload ? '有待上传任务时自动消费队列，并遵守限流与请求预算' : '仍会更新待上传队列，但不会自动消费，只能手动开始同步');
     addRow('云端快照缓存', numberOr(storageCfg.snapshot_ttl_seconds, 300) + ' 秒', '', '复用云端目录快照的 TTL；0 表示不缓存，完整校准会强制刷新');
-    const fullScanHours = numberOr(schedule.full_scan_hours, 24);
-    addRow('定期完整校准', fullScanHours > 0 ? '每 ' + fullScanHours + ' 小时' : '已禁用', fullScanHours > 0 ? 'good' : '', fullScanHours > 0 ? '默认每天一次全量扫描并核对云端差异，校准漏掉的变化' : '禁用定期完整校准，手动“完整校准”始终可用');
+    const fullScanHours = numberOr(schedule.full_scan_hours, 0);
+    addRow('定期完整校准', fullScanHours > 0 ? '每 ' + fullScanHours + ' 小时' : '已禁用', fullScanHours > 0 ? 'good' : '', fullScanHours > 0 ? '定期全量扫描并核对云端差异，可发现 115 云端外部变动' : '禁用定期完整校准，手动“完整校准”始终可用');
     addRow('手动完整校准', '始终可用', '', '点击右侧“完整校准”可强制全量扫描并刷新云端快照');
-    addRow('扫描方式', storageCfg.incremental_enabled !== false ? '事件驱动' + (fullScanHours > 0 ? ' + 定期完整校准' : '') : '全量扫描（哈希缓存）', '', '本地文件变化由事件驱动处理，定期完整校准负责兜底核对');
+    addRow('扫描方式', storageCfg.incremental_enabled !== false ? '事件驱动' + (fullScanHours > 0 ? ' + 定期完整校准' : '') : '全量扫描（哈希缓存）', '', '本地变化按 watcher 事件增量处理；云端外部变动需手动或定期完整校准发现');
     addRow('同步目标', textOr(storageCfg.target_path, '/') + '（CID ' + textOr(storageCfg.target_cid, '0') + '）', '', '云端 115 目标目录');
     host.replaceChildren(...rows);
   }
@@ -2494,7 +2494,7 @@ body.rail-collapsed .rail-fab{display:inline-flex}
       ['自动整理', (config.schedule?.auto_reconcile ?? true) ? '已开启 · 仅文件 rename/move' : '未开启'],
       ['自动上传', (config.schedule?.auto_upload ?? true) ? '已开启' : '未开启（仅更新队列）'],
       ['云端快照缓存', numberOr(config.storage?.snapshot_ttl_seconds, 300) + ' 秒'],
-      ['定期完整校准', numberOr(config.schedule?.full_scan_hours, 24) > 0 ? '每 ' + numberOr(config.schedule.full_scan_hours, 24) + ' 小时' : '已禁用 · 可手动校准'],
+      ['定期完整校准', numberOr(config.schedule?.full_scan_hours, 0) > 0 ? '每 ' + numberOr(config.schedule.full_scan_hours, 0) + ' 小时' : '已禁用 · 可手动校准'],
       ['账号健康', textOr(health.status_label || health.status, '检测中')],
       ['请求次数上限', numberOr(config.health?.request_budget_per_hour, 120) + ' 次/小时 · ' + numberOr(config.health?.request_budget_per_day, 1200) + ' 次/日'],
       ['任务引擎', stats.running ? '同步中' : '空闲'],
